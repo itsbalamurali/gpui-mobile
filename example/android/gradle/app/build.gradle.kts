@@ -66,10 +66,21 @@ android {
         targetCompatibility = JavaVersion.VERSION_1_8
     }
 
-    // Tell Gradle where the pre-built .so files live.
+    // Tell Gradle where the pre-built .so files live, and compile the Java
+    // natives shipped with the crate (src/android/java and every
+    // src/packages/<name>/java folder) instead of keeping copies here.
+    // New packages with a java/ folder are picked up automatically.
     sourceSets {
         getByName("main") {
             jniLibs.srcDirs("src/main/jniLibs")
+
+            // The module directory is <repo>/example/android/gradle/app.
+            val crateSrc = file("../../../../src")
+            java.srcDir(File(crateSrc, "android/java"))
+            File(crateSrc, "packages")
+                .listFiles { dir -> File(dir, "java").isDirectory }
+                ?.sortedBy { it.name }
+                ?.forEach { java.srcDir(File(it, "java")) }
         }
     }
 
