@@ -36,9 +36,21 @@ package. They ship with the crate:
   `GpuiInputActivity`, `GpuiPathPicker`, `GpuiPickerActivity`,
   `GpuiPlatformView`) are in `src/android/java/`.
 
-An app that enables a package must add that package's `java` folder to its
-Gradle source set, plus `src/android/java` if it uses any of the shared
-classes. With the `clipboard` feature on, for example:
+An app adds the `java` folder of each package it enables to its Gradle source
+set.
+
+It also adds `src/android/java` when it uses the shared classes. These
+packages need it: `file_selector` and `image_picker` (for
+`GpuiPickerActivity`), and `camera`, `video_player`, `webview` and `maps`
+(their views are created by `GpuiPlatformView`). So does any app that uses
+`GpuiActivity` as its activity.
+
+`src/android/java` compiles on its own. It finds `GpuiMediaSession`,
+`GpuiVideoPlayer` and `GpuiCamera` by name at runtime, so the `media_session`,
+`video_player` and `camera` folders are needed only when the app uses that
+package.
+
+With the `clipboard` feature on, for example:
 
 ```kotlin
 android {
