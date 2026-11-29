@@ -12,6 +12,8 @@ import android.view.KeyEvent;
 
 import androidx.core.splashscreen.SplashScreen;
 
+import java.lang.reflect.InvocationTargetException;
+
 /**
  * Custom Activity extending NativeActivity that integrates with the
  * AndroidX SplashScreen API.
@@ -126,8 +128,18 @@ public class GpuiActivity extends GpuiInputActivity {
 
     @Override
     protected void onDestroy() {
-        // Release media session when activity is destroyed.
-        GpuiMediaSession.release();
+        // Release media session when activity is destroyed. GpuiMediaSession ships
+        // with the media_session package's java folder, which an app may leave out,
+        // so it is looked up by name instead of referenced at compile time.
+        try {
+            Class.forName("dev.gpui.mobile.GpuiMediaSession").getMethod("release").invoke(null);
+        } catch (ClassNotFoundException e) {
+            Log.d("GpuiActivity", "GpuiMediaSession not in this build, nothing to release");
+        } catch (ReflectiveOperationException e) {
+            Throwable cause = e instanceof InvocationTargetException && e.getCause() != null
+                    ? e.getCause() : e;
+            Log.e("GpuiActivity", "GpuiMediaSession.release failed", cause);
+        }
         super.onDestroy();
     }
 
