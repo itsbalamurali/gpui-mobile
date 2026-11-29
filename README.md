@@ -39,6 +39,31 @@ listener that tells Rust when a client connects or the last one leaves. A host t
 extend it needs the same two pieces; without them accessibility stays off and a warning is
 logged.
 
+## Android Java sources
+
+Several packages call into small Java helper classes in the `dev.gpui.mobile`
+package. They ship with the crate:
+
+- Each package keeps its own helpers in `src/packages/<name>/java/`, for
+  example `src/packages/clipboard/java/dev/gpui/mobile/GpuiClipboard.java`.
+- Classes used by the core or by more than one package (`GpuiActivity`,
+  `GpuiInputActivity`, `GpuiPathPicker`, `GpuiPickerActivity`,
+  `GpuiPlatformView`) are in `src/android/java/`.
+
+An app that enables a package must add that package's `java` folder to its
+Gradle source set, plus `src/android/java` if it uses any of the shared
+classes. With the `clipboard` feature on, for example:
+
+```kotlin
+android {
+    sourceSets {
+        getByName("main") {
+            java.directories.add("<path to gpui-mobile>/src/packages/clipboard/java")
+        }
+    }
+}
+```
+
 ## Quick Start
 
 ### Prerequisites
