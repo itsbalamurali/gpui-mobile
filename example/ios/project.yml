@@ -72,6 +72,7 @@ targets:
           - "-framework Contacts"
           - "-framework EventKit"
           - "-framework StoreKit"
+          - "-framework LinkPresentation"
           - "-framework CoreMotion"
           - "-ObjC"
         # Preprocessor macros — enable Rust GPUI integration

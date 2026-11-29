@@ -1,9 +1,10 @@
 use crate::android::jni::{self as jni_helpers, JniExt};
-use jni::objects::JValue;
+use jni::objects::{JObject, JValue};
 
-pub fn share_text(text: &str, subject: Option<&str>) -> Result<(), String> {
+pub fn share_text(text: &str, subject: Option<&str>, title: Option<&str>) -> Result<(), String> {
     let text = text.to_owned();
     let subject = subject.map(|s| s.to_owned());
+    let title = title.map(|s| s.to_owned());
     jni_helpers::with_env(|env| {
         let activity = jni_helpers::activity(env)?;
 
@@ -60,8 +61,31 @@ pub fn share_text(text: &str, subject: Option<&str>) -> Result<(), String> {
                 .e()?;
         }
 
-        // Intent chooser = Intent.createChooser(intent, "Share")
-        let chooser_title = env.new_string("Share").e()?;
+        // Since Android 10 the Sharesheet ignores the chooser title for ACTION_SEND and
+        // shows the intent's EXTRA_TITLE as the content-preview title instead.
+        // intent.putExtra(Intent.EXTRA_TITLE, title) if provided
+        if let Some(ref title) = title {
+            let extra_title_key = env.new_string("android.intent.extra.TITLE").e()?;
+            let extra_title_val = env.new_string(title).e()?;
+            let _ = env
+                .call_method(
+                    &intent,
+                    jni::jni_str!("putExtra"),
+                    jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"),
+                    &[
+                        JValue::Object(&extra_title_key),
+                        JValue::Object(&extra_title_val),
+                    ],
+                )
+                .e()?;
+        }
+
+        // Intent chooser = Intent.createChooser(intent, title)
+        // A null title leaves the system's localized default.
+        let chooser_title = match title {
+            Some(ref title) => JObject::from(env.new_string(title).e()?),
+            None => JObject::null(),
+        };
         let chooser_cls = env
             .find_class(jni::jni_str!("android/content/Intent"))
             .e()?;
