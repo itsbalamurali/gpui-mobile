@@ -62,12 +62,16 @@ use super::{
 };
 use gpui_wgpu::GpuContext;
 
-// ── stub: clipboard ───────────────────────────────────────────────────────────
+// ── clipboard ─────────────────────────────────────────────────────────────────
 
-/// Android clipboard (thin wrapper over `ClipboardManager` via JNI).
+/// Android clipboard: an in-process string.
 ///
-/// A real implementation would call into Java via `jni-rs`; for now we use
-/// an in-process string store so the rest of the platform compiles.
+/// With the `clipboard` feature on, [`AndroidPlatform`] routes GPUI's clipboard
+/// through `packages::clipboard` (`ClipboardManager` over JNI, via the package's
+/// Java helper in `src/packages/clipboard/java`) and keeps this string only as a
+/// fallback for when that call fails (no `JavaVM` as in the unit tests, the
+/// helper class missing). With the feature off this string is the whole
+/// clipboard.
 #[derive(Default)]
 pub struct AndroidClipboard {
     contents: Option<String>,
@@ -649,13 +653,30 @@ impl AndroidPlatform {
 
     // ── clipboard ─────────────────────────────────────────────────────────────
 
-    /// Write `text` to the clipboard.
+    /// Write `text` to the clipboard: the system one when the `clipboard`
+    /// feature is on (`packages::clipboard::set_text`), and always the
+    /// in-process fallback, so copy and paste keep working inside the app when
+    /// the JNI call fails.
     pub fn write_to_clipboard(&self, text: String) {
+        // The JNI call runs before taking the state lock: it is a binder
+        // transaction and must not hold up the rest of the platform.
+        #[cfg(feature = "clipboard")]
+        if let Err(error) = crate::packages::clipboard::set_text(&text) {
+            log::warn!("clipboard: set_text failed: {error}");
+        }
         self.state.lock().clipboard.write(text);
     }
 
-    /// Read the current clipboard contents.
+    /// Read the clipboard's text: the system one when the `clipboard` feature
+    /// is on (`packages::clipboard::get_text`; `None` when it is empty or not
+    /// text), the in-process fallback when that call fails or the feature is
+    /// off.
     pub fn read_from_clipboard(&self) -> Option<String> {
+        #[cfg(feature = "clipboard")]
+        match crate::packages::clipboard::get_text() {
+            Ok(text) => return text,
+            Err(error) => log::debug!("clipboard: get_text failed: {error}"),
+        }
         self.state.lock().clipboard.read()
     }
 
@@ -1257,18 +1278,16 @@ impl Platform for AndroidPlatform {
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.state
-            .lock()
-            .clipboard
-            .read()
-            .map(ClipboardItem::new_string)
+        AndroidPlatform::read_from_clipboard(self).map(ClipboardItem::new_string)
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.state
-            .lock()
-            .clipboard
-            .write(item.text().unwrap_or_default());
+        // Only text reaches the system clipboard; an image-only item would
+        // otherwise replace whatever the user copied with an empty string.
+        match item.text() {
+            Some(text) => AndroidPlatform::write_to_clipboard(self, text),
+            None => log::debug!("clipboard: item has no text, nothing written"),
+        }
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -1603,6 +1622,9 @@ mod tests {
     }
 
     // ── clipboard ─────────────────────────────────────────────────────────────
+    //
+    // Unit tests have no JavaVM, so with the `clipboard` feature the JNI call
+    // fails and these cover the in-process fallback; the JNI path needs a device.
 
     #[test]
     fn clipboard_round_trip() {
