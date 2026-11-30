@@ -8,7 +8,9 @@ import android.text.InputType;
 import android.text.Selection;
 import android.text.TextWatcher;
 import android.view.KeyEvent;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityManager;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -20,6 +22,16 @@ import android.widget.EditText;
 public class GpuiInputActivity extends NativeActivity {
     private InputProxy input;
 
+    /**
+     * Tells Rust whether an accessibility client (a screen reader, or UiAutomation, which
+     * is what {@code uiautomator dump} and Appium use) is connected. AccessKit's Android
+     * adapter never learns that one left, and GPUI rebuilds its whole accessibility tree on
+     * every frame until told otherwise, so Rust stops building it when this says false.
+     * AccessibilityManager's enabled state is true while a service or UiAutomation is bound.
+     */
+    private final AccessibilityManager.AccessibilityStateChangeListener a11yListener =
+            enabled -> nativeA11yClients(enabled);
+
     @Override protected void onCreate(Bundle state) {
         // NativeActivity's dlopen alone does not register JNI native methods.
         try {
@@ -30,6 +42,28 @@ public class GpuiInputActivity extends NativeActivity {
             throw new IllegalStateException(error);
         }
         super.onCreate(state);
+        AccessibilityManager manager = (AccessibilityManager) getSystemService(ACCESSIBILITY_SERVICE);
+        if (manager != null) manager.addAccessibilityStateChangeListener(a11yListener);
+    }
+
+    @Override protected void onDestroy() {
+        AccessibilityManager manager = (AccessibilityManager) getSystemService(ACCESSIBILITY_SERVICE);
+        if (manager != null) manager.removeAccessibilityStateChangeListener(a11yListener);
+        super.onDestroy();
+    }
+
+    /**
+     * The leaf view NativeActivity draws its surface into: Rust attaches the accessibility
+     * adapter (AccessKit) to it, so assistive technology and UiAutomator see GPUI's node
+     * tree under it. The content is a stack of wrappers over that view, and the soft-keyboard
+     * proxy is added after it, so child 0 is always the way down.
+     */
+    public View gpuiA11yHost() {
+        View view = findViewById(android.R.id.content);
+        while (view instanceof ViewGroup && ((ViewGroup) view).getChildCount() > 0) {
+            view = ((ViewGroup) view).getChildAt(0);
+        }
+        return view;
     }
 
     public void gpuiShowKeyboard(int keyboardType, long session) {
@@ -226,4 +260,6 @@ public class GpuiInputActivity extends NativeActivity {
     }
 
     private static native void nativeIme(long session, int kind, String text, int start, int end);
+
+    private static native void nativeA11yClients(boolean connected);
 }
