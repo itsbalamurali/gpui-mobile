@@ -174,6 +174,86 @@ fn request_high_frame_rate(window: &NativeWindow) {
     }
 }
 
+// ── Render scale: render at a reduced resolution (opt-in) ─────────────────────
+//
+// With `GPUI_RENDER_SCALE=NN` (or the Android property `debug.gpui.render_scale`,
+// see `crate::render_scale`) the window's buffers are NN% of its size per side
+// and the compositor's hardware scaler stretches them to the window. What
+// changes, all of it here:
+//
+// * `ANativeWindow_setBuffersGeometry` fixes the buffers' size (`apply_buffer_size`)
+//   and the wgpu surface is configured at that size;
+// * GPUI's scale factor is the display density times the ratio, so the layout
+//   in logical pixels is the one of the full-size window;
+// * what arrives in the window's own pixels is multiplied by the ratio before
+//   it is divided by that scale factor: touch (`handle_touch`) and the
+//   safe-area insets (`update_safe_area_from_content_rect`).
+//
+// `WindowState::width`/`height` (GPUI's physical size) are buffer pixels,
+// `full_width`/`full_height` the window's own. wgpu-hal's GLES
+// `Instance::create_surface` calls `ANativeWindow_setBuffersGeometry(window, 0,
+// 0, format)` itself, which resets the geometry, so it is applied after the
+// renderer has made its surface, never before.
+//
+// Whether the getters (`ANativeWindow_getWidth`) report the window or the
+// buffers after the geometry is fixed is not something this relies on:
+// `full_window_size` puts the geometry back to the default for the read.
+
+/// The window last measured by `full_window_size`: the `ANativeWindow`'s
+/// address and its size in the window's own pixels, for `AndroidDisplay`.
+static FULL_SIZE: Mutex<Option<(usize, i32, i32)>> = Mutex::new(None);
+
+/// `ANativeWindow_setBuffersGeometry(window, width, height, <current format>)`.
+/// The format is read and passed back: 0 would put the window's base format in
+/// force, over the one the EGL config made the window use.
+fn set_buffers_geometry(window: &NativeWindow, width: i32, height: i32) {
+    let ptr = window.ptr().as_ptr();
+    let status = unsafe {
+        let format = ndk_sys::ANativeWindow_getFormat(ptr).max(0);
+        ndk_sys::ANativeWindow_setBuffersGeometry(ptr, width, height, format)
+    };
+    if status != 0 {
+        log::warn!(
+            "ANativeWindow_setBuffersGeometry({width}x{height}) failed with status {status}"
+        );
+    }
+}
+
+/// The size of `window` on screen, in its own pixels: `width()`/`height()`
+/// when the render-scale option is off. When it is on, the buffer geometry is
+/// put back to the default for the read, so the getters can't answer with the
+/// buffers' size; the caller fixes it again with `apply_buffer_size`.
+fn full_window_size(window: &NativeWindow) -> (i32, i32) {
+    if crate::render_scale::percent().is_none() {
+        return (window.width(), window.height());
+    }
+    set_buffers_geometry(window, 0, 0);
+    let (width, height) = (window.width(), window.height());
+    *FULL_SIZE.lock() = Some((window.ptr().as_ptr() as usize, width, height));
+    (width, height)
+}
+
+/// With the render-scale option on, fixes the buffers of `window` at
+/// `width` x `height`; otherwise does nothing.
+fn apply_buffer_size(window: &NativeWindow, width: i32, height: i32) {
+    if crate::render_scale::percent().is_some() {
+        set_buffers_geometry(window, width, height);
+    }
+}
+
+/// What `AndroidDisplay` reports as the size of `window`: the size on screen
+/// even while the render-scale option has the buffers at another one.
+pub(crate) fn display_size(window: &NativeWindow) -> (i32, i32) {
+    if crate::render_scale::percent().is_some() {
+        if let Some((addr, width, height)) = *FULL_SIZE.lock() {
+            if addr == window.ptr().as_ptr() as usize {
+                return (width, height);
+            }
+        }
+    }
+    (window.width(), window.height())
+}
+
 // ── callback type aliases ─────────────────────────────────────────────────────
 
 /// Called once per VSync tick to produce the next `Scene`.
@@ -267,9 +347,15 @@ struct WindowState {
     /// The wgpu renderer from `gpui_wgpu`.  `None` while the surface is unavailable.
     renderer: Option<WgpuRenderer>,
 
-    /// Cached display geometry.
+    /// Cached display geometry: GPUI's physical size, which is the buffers'
+    /// size (the window's own unless the render-scale option is on).
     width: i32,
     height: i32,
+    /// The window's size in its own pixels, what touch and insets arrive in:
+    /// equal to `width`/`height` unless the render-scale option is on.
+    full_width: i32,
+    full_height: i32,
+    /// GPUI's scale factor: the display density, times `render_scale::ratio()`.
     scale_factor: f32,
 
     /// Safe area insets in physical (device) pixels.
@@ -373,13 +459,20 @@ impl AndroidWindow {
     ) -> Result<Arc<Self>> {
         request_high_frame_rate(&native_window);
 
-        let width = native_window.width();
-        let height = native_window.height();
+        let (full_width, full_height) = full_window_size(&native_window);
+        let (width, height) = (
+            crate::render_scale::scaled(full_width),
+            crate::render_scale::scaled(full_height),
+        );
+        // GPUI's scale factor; the density itself is `scale_factor` as given.
+        let scale_factor = scale_factor * crate::render_scale::ratio();
 
         log::info!(
-            "AndroidWindow::new — {}×{} scale={:.1}",
+            "AndroidWindow::new — {}×{} (window {}×{}) scale={:.2}",
             width,
             height,
+            full_width,
+            full_height,
             scale_factor
         );
 
@@ -391,6 +484,8 @@ impl AndroidWindow {
             transparent,
         )
         .context("failed to create gpui_wgpu renderer")?;
+        // After the renderer: its surface reset the geometry.
+        apply_buffer_size(&native_window, width, height);
 
         let id = native_window.ptr().as_ptr() as u64;
         let surface_window_addr = native_window.ptr().as_ptr() as usize;
@@ -401,6 +496,8 @@ impl AndroidWindow {
             renderer: Some(renderer),
             width,
             height,
+            full_width,
+            full_height,
             scale_factor,
             safe_area_insets: SafeAreaInsets::default(),
             appearance: WindowAppearance::Light,
@@ -436,6 +533,8 @@ impl AndroidWindow {
             renderer: None,
             width,
             height,
+            full_width: width,
+            full_height: height,
             scale_factor,
             safe_area_insets: SafeAreaInsets::default(),
             appearance: WindowAppearance::Light,
@@ -468,8 +567,11 @@ impl AndroidWindow {
     pub fn init_window(&self, native_window: NativeWindow, gpu_context: GpuContext) -> Result<()> {
         request_high_frame_rate(&native_window);
 
-        let width = native_window.width();
-        let height = native_window.height();
+        let (full_width, full_height) = full_window_size(&native_window);
+        let (width, height) = (
+            crate::render_scale::scaled(full_width),
+            crate::render_scale::scaled(full_height),
+        );
 
         let mut state = self.state.lock();
         let transparent = state.transparent;
@@ -553,11 +655,17 @@ impl AndroidWindow {
             );
         }
 
+        // After the renderer's surface, which reset the geometry (all three
+        // branches above made one).
+        apply_buffer_size(&native_window, width, height);
+
         // Store the new native window (drops previous one if any).
         let size_changed = state.width != width || state.height != height;
         state.native_window = Some(native_window);
         state.width = width;
         state.height = height;
+        state.full_width = full_width;
+        state.full_height = full_height;
         state.is_active = true;
         self.active
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -626,6 +734,7 @@ impl AndroidWindow {
 
         // Release our reference on the native window.
         state.native_window = None;
+        *FULL_SIZE.lock() = None;
 
         state.is_active = false;
         self.active
@@ -644,13 +753,21 @@ impl AndroidWindow {
         let (new_w, new_h, scale) = {
             let mut state = self.state.lock();
 
-            let nw = match state.native_window.as_ref() {
+            let nw = match state.native_window.clone() {
                 Some(nw) => nw,
                 None => return,
             };
 
-            let new_w = nw.width();
-            let new_h = nw.height();
+            // With the render-scale option on, the buffers' size follows the
+            // window's: the window is measured, the buffers' geometry is fixed
+            // again (it was put back to the default for the read) before the
+            // surface is configured for the new size.
+            let (full_w, full_h) = full_window_size(&nw);
+            let new_w = crate::render_scale::scaled(full_w);
+            let new_h = crate::render_scale::scaled(full_h);
+            apply_buffer_size(&nw, new_w, new_h);
+            state.full_width = full_w;
+            state.full_height = full_h;
 
             if new_w == state.width && new_h == state.height {
                 log::debug!("handle_resize: no change ({}×{})", new_w, new_h);
@@ -811,7 +928,15 @@ impl AndroidWindow {
     /// The callback is taken out of the lock before invocation (same pattern
     /// as `request_frame`) to avoid potential deadlocks if the callback
     /// re-enters any window method that needs the lock.
-    pub fn handle_touch(&self, point: TouchPoint) {
+    pub fn handle_touch(&self, mut point: TouchPoint) {
+        // With the render-scale option on, touch arrives in the window's own
+        // pixels and GPUI's scale factor is the density times the ratio, so it
+        // goes in buffer pixels. A ratio of exactly 1.0 leaves it as it is.
+        let ratio = crate::render_scale::ratio();
+        if ratio != 1.0 {
+            point.x *= ratio;
+            point.y *= ratio;
+        }
         let cb = {
             let mut state = self.state.lock();
             state.touch_callback.take()
@@ -987,6 +1112,13 @@ impl AndroidWindow {
         self.state.lock().scale_factor
     }
 
+    /// The display density: device pixels of the window itself per logical
+    /// pixel. It is `scale_factor()` unless the render-scale option is on, which
+    /// has GPUI render fewer pixels per logical pixel than the window has.
+    pub fn density(&self) -> f32 {
+        self.state.lock().scale_factor / crate::render_scale::ratio()
+    }
+
     /// Returns the current safe area insets in physical (device) pixels.
     pub fn safe_area_insets(&self) -> SafeAreaInsets {
         self.state.lock().safe_area_insets
@@ -1011,11 +1143,15 @@ impl AndroidWindow {
         content_bottom: i32,
     ) {
         let mut state = self.state.lock();
+        // The content rect is in the window's own pixels; the insets are kept
+        // in GPUI's physical pixels (the buffers'), which differ only with the
+        // render-scale option on.
+        let ratio = crate::render_scale::ratio();
         let insets = SafeAreaInsets {
-            top: content_top as f32,
-            bottom: (state.height - content_bottom).max(0) as f32,
-            left: content_left as f32,
-            right: (state.width - content_right).max(0) as f32,
+            top: content_top as f32 * ratio,
+            bottom: (state.full_height - content_bottom).max(0) as f32 * ratio,
+            left: content_left as f32 * ratio,
+            right: (state.full_width - content_right).max(0) as f32 * ratio,
         };
         log::info!(
             "safe_area_insets updated: top={:.0} bottom={:.0} left={:.0} right={:.0} (physical px)",

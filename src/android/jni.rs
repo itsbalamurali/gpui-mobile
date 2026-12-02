@@ -501,7 +501,11 @@ fn process_input_events(app: &AndroidApp) {
                                             _ => 0,
                                         }
                                     );
-                                    let scale = win.scale_factor();
+                                    // The touch is in the window's own pixels:
+                                    // divide by the density, not by GPUI's
+                                    // scale factor (they differ with the
+                                    // render-scale option on).
+                                    let scale = win.density();
                                     let logical_x = primary.x() / scale;
                                     let logical_y = primary.y() / scale;
                                     registry.hit_test(logical_x, logical_y)

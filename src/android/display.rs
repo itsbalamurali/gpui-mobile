@@ -106,7 +106,9 @@ impl AndroidDisplay {
     /// Physical width of the display in device pixels.
     pub fn physical_width(&self) -> DevicePixels {
         match &self.window {
-            Some(nw) => DevicePixels(nw.width()),
+            // The window's own size, also while the render-scale option
+            // (`crate::render_scale`) has its buffers at another one.
+            Some(nw) => DevicePixels(super::window::display_size(nw).0),
             None => DevicePixels(0),
         }
     }
@@ -114,7 +116,7 @@ impl AndroidDisplay {
     /// Physical height of the display in device pixels.
     pub fn physical_height(&self) -> DevicePixels {
         match &self.window {
-            Some(nw) => DevicePixels(nw.height()),
+            Some(nw) => DevicePixels(super::window::display_size(nw).1),
             None => DevicePixels(0),
         }
     }

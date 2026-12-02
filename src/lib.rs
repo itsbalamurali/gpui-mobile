@@ -81,6 +81,8 @@ pub(crate) mod frame_pacer;
 pub mod momentum;
 pub mod packages;
 pub mod platform_view;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub mod render_scale;
 pub mod target_platform;
 
 // ── System chrome (status bar / navigation bar) styling ──────────────────────
