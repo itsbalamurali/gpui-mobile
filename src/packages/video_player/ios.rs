@@ -73,13 +73,11 @@ pub fn set_url(id: u32, url: &str) -> Result<VideoInfo, String> {
         let url_str = make_nsstring(url);
         let nsurl: *mut AnyObject = msg_send![class!(NSURL), URLWithString: url_str];
         if nsurl.is_null() {
-            let _: () = msg_send![url_str, release];
             return Err("Invalid URL".into());
         }
 
         let item: *mut AnyObject = msg_send![class!(AVPlayerItem), playerItemWithURL: nsurl];
         let _: () = msg_send![entry.player, replaceCurrentItemWithPlayerItem: item];
-        let _: () = msg_send![url_str, release];
 
         wait_for_item_ready(entry.player)?;
         get_video_info(entry.player)
@@ -91,13 +89,11 @@ pub fn set_file_path(id: u32, path: &str) -> Result<VideoInfo, String> {
         let path_str = make_nsstring(path);
         let nsurl: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: path_str];
         if nsurl.is_null() {
-            let _: () = msg_send![path_str, release];
             return Err("Invalid file path".into());
         }
 
         let item: *mut AnyObject = msg_send![class!(AVPlayerItem), playerItemWithURL: nsurl];
         let _: () = msg_send![entry.player, replaceCurrentItemWithPlayerItem: item];
-        let _: () = msg_send![path_str, release];
 
         wait_for_item_ready(entry.player)?;
         get_video_info(entry.player)
