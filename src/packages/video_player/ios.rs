@@ -224,7 +224,9 @@ struct CMTime {
 
 unsafe impl Encode for CMTime {
     const ENCODING: Encoding = Encoding::Struct(
-        "CMTime",
+        // CMTime is an anonymous `typedef struct`, so the runtime encodes it
+        // as `{?=qiIq}`; a named struct fails objc2's debug-build check.
+        "?",
         &[
             Encoding::LongLong,
             Encoding::Int,
