@@ -1,6 +1,6 @@
 //! Shared iOS utility helpers.
 
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
 
 /// Create an autoreleased `NSString` from a Rust `&str`.
@@ -20,4 +20,18 @@ pub unsafe fn nsstring(s: &str) -> *mut AnyObject {
         encoding: 4u64 // NSUTF8StringEncoding
     ];
     msg_send![ns, autorelease]
+}
+
+/// Refuse a call that blocks until the main run loop completes some work.
+///
+/// On the main thread such a wait can never end, so `what` fails at once
+/// instead of after its timeout.
+pub(crate) fn ensure_off_main_thread(what: &str) -> Result<(), String> {
+    let main: Bool = unsafe { msg_send![class!(NSThread), isMainThread] };
+    if main.as_bool() {
+        return Err(format!(
+            "Call {what} off the main thread; it waits on the main run loop, which cannot turn while it blocks"
+        ));
+    }
+    Ok(())
 }

@@ -69,6 +69,9 @@ pub fn get_player_ptr(id: u32) -> Option<*mut AnyObject> {
 }
 
 pub fn set_url(id: u32, url: &str) -> Result<VideoInfo, String> {
+    // The wait below polls an item status that AVFoundation updates on the
+    // main run loop.
+    crate::ios::util::ensure_off_main_thread("VideoPlayer::set_url")?;
     with_player(id, |entry| unsafe {
         let url_str = make_nsstring(url);
         let nsurl: *mut AnyObject = msg_send![class!(NSURL), URLWithString: url_str];
@@ -85,6 +88,9 @@ pub fn set_url(id: u32, url: &str) -> Result<VideoInfo, String> {
 }
 
 pub fn set_file_path(id: u32, path: &str) -> Result<VideoInfo, String> {
+    // The wait below polls an item status that AVFoundation updates on the
+    // main run loop.
+    crate::ios::util::ensure_off_main_thread("VideoPlayer::set_file_path")?;
     with_player(id, |entry| unsafe {
         let path_str = make_nsstring(path);
         let nsurl: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: path_str];

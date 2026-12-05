@@ -112,6 +112,9 @@ impl VideoPlayer {
     }
 
     /// Set video source from a URL.
+    ///
+    /// Blocks until the video is ready to play (up to 5 s). On iOS, call it off
+    /// the main thread: readiness arrives through the main run loop.
     pub fn set_url(&self, url: &str) -> Result<VideoInfo, String> {
         #[cfg(target_os = "ios")]
         {
@@ -129,6 +132,9 @@ impl VideoPlayer {
     }
 
     /// Set video source from a file path.
+    ///
+    /// Blocks until the video is ready to play (up to 5 s). On iOS, call it off
+    /// the main thread: readiness arrives through the main run loop.
     pub fn set_file_path(&self, path: &str) -> Result<VideoInfo, String> {
         #[cfg(target_os = "ios")]
         {
