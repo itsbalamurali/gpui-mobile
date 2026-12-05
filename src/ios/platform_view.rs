@@ -352,6 +352,18 @@ impl IosPlatformView {
                 bounds.height as f64,
             );
             let _: () = msg_send![view, setFrame: frame];
+            // CALayer sublayers do not autoresize on iOS: the AVPlayerLayer and
+            // the capture preview layer got their frame once, at creation.
+            let local = ObjcCGRect::new(0.0, 0.0, bounds.width as f64, bounds.height as f64);
+            let layer: *mut AnyObject = msg_send![view, layer];
+            let sublayers: *mut AnyObject = msg_send![layer, sublayers];
+            if !sublayers.is_null() {
+                let count: usize = msg_send![sublayers, count];
+                for index in 0..count {
+                    let sublayer: *mut AnyObject = msg_send![sublayers, objectAtIndex: index];
+                    let _: () = msg_send![sublayer, setFrame: local];
+                }
+            }
         }
     }
 }
