@@ -310,7 +310,9 @@ impl IosPlatformView {
                         if !vc_view.is_null() {
                             // Get the Metal view
                             let metal_view = window.metal_view_ptr();
-                            if !metal_view.is_null() {
+                            // The controller's view is the Metal view itself, so
+                            // it has no sibling to sit below; add on top of it.
+                            if !metal_view.is_null() && metal_view != vc_view {
                                 // Insert below the Metal view so GPUI renders on top
                                 let _: () = msg_send![
                                     vc_view,
@@ -454,6 +456,7 @@ impl PlatformViewFactory for IosPlatformViewFactory {
         #[cfg(target_os = "ios")]
         {
             let view = IosPlatformView::new(&self.view_type, params)?;
+            view.insert_into_window()?;
             Ok(Box::new(view))
         }
         #[cfg(not(target_os = "ios"))]
