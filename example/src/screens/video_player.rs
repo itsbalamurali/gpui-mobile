@@ -737,6 +737,9 @@ fn load_video(index: usize, cx: &mut gpui::Context<Router>) {
         st.surface_visible = false;
         match st.player.take() {
             Some(mut p) => {
+                // Replacing the item keeps the player's rate, so the new
+                // video would start on its own, even after the user left.
+                let _ = p.pause();
                 let _ = p.hide_surface();
                 Some((p, generation))
             }
