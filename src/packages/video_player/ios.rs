@@ -1,5 +1,6 @@
 use super::VideoInfo;
-use objc2::encode::{Encode, Encoding, RefEncode};
+use crate::ios::cg_types::ObjcCGSize;
+use crate::ios::cm_types::CMTime;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use std::collections::HashMap;
@@ -127,7 +128,7 @@ pub fn pause(id: u32) -> Result<(), String> {
 pub fn seek(id: u32, position_ms: u64) -> Result<(), String> {
     with_player(id, |entry| {
         unsafe {
-            let time = make_cmtime(position_ms);
+            let time = CMTime::from_millis(position_ms);
             let _: () = msg_send![entry.player, seekToTime: time];
         }
         Ok(())
@@ -172,7 +173,7 @@ pub fn set_looping(id: u32, looping: bool) -> Result<(), String> {
 pub fn position(id: u32) -> Result<u64, String> {
     with_player(id, |entry| unsafe {
         let time: CMTime = msg_send![entry.player, currentTime];
-        Ok(cmtime_to_ms(time))
+        Ok(time.as_millis())
     })
 }
 
@@ -183,7 +184,7 @@ pub fn duration(id: u32) -> Result<u64, String> {
             return Err("No current item".into());
         }
         let dur: CMTime = msg_send![item, duration];
-        Ok(cmtime_to_ms(dur))
+        Ok(dur.as_millis())
     })
 }
 
@@ -193,7 +194,7 @@ pub fn video_size(id: u32) -> Result<(u32, u32), String> {
         if item.is_null() {
             return Err("No current item".into());
         }
-        let size: CGSize = msg_send![item, presentationSize];
+        let size: ObjcCGSize = msg_send![item, presentationSize];
         Ok((size.width as u32, size.height as u32))
     })
 }
@@ -217,79 +218,6 @@ pub fn dispose(id: u32) -> Result<(), String> {
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
-
-/// CMTime layout as used by AVFoundation.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct CMTime {
-    value: i64,
-    timescale: i32,
-    flags: u32,
-    epoch: i64,
-}
-
-unsafe impl Encode for CMTime {
-    const ENCODING: Encoding = Encoding::Struct(
-        // CMTime is an anonymous `typedef struct`, so the runtime encodes it
-        // as `{?=qiIq}`; a named struct fails objc2's debug-build check.
-        "?",
-        &[
-            Encoding::LongLong,
-            Encoding::Int,
-            Encoding::UInt,
-            Encoding::LongLong,
-        ],
-    );
-}
-
-unsafe impl RefEncode for CMTime {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
-}
-
-/// CGSize layout.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct CGSize {
-    width: f64,
-    height: f64,
-}
-
-unsafe impl Encode for CGSize {
-    const ENCODING: Encoding = Encoding::Struct("CGSize", &[Encoding::Double, Encoding::Double]);
-}
-
-unsafe impl RefEncode for CGSize {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
-}
-
-/// CMTime flag indicating a valid time.
-const CMTIME_FLAGS_VALID: u32 = 1;
-/// CMTime flag indicating positive infinity.
-const CMTIME_FLAGS_POSITIVE_INFINITY: u32 = 4;
-
-/// Create a CMTime from milliseconds.
-fn make_cmtime(ms: u64) -> CMTime {
-    CMTime {
-        value: ms as i64,
-        timescale: 1000,
-        flags: CMTIME_FLAGS_VALID,
-        epoch: 0,
-    }
-}
-
-/// Convert a CMTime to milliseconds.
-fn cmtime_to_ms(time: CMTime) -> u64 {
-    if time.flags & CMTIME_FLAGS_VALID == 0 {
-        return 0;
-    }
-    if time.flags & CMTIME_FLAGS_POSITIVE_INFINITY != 0 {
-        return 0;
-    }
-    if time.timescale <= 0 {
-        return 0;
-    }
-    ((time.value as f64 / time.timescale as f64) * 1000.0).max(0.0) as u64
-}
 
 unsafe fn make_nsstring(s: &str) -> *mut AnyObject {
     crate::ios::util::nsstring(s)
@@ -322,10 +250,10 @@ unsafe fn get_video_info(player: *mut AnyObject) -> Result<VideoInfo, String> {
     }
 
     let dur: CMTime = msg_send![item, duration];
-    let size: CGSize = msg_send![item, presentationSize];
+    let size: ObjcCGSize = msg_send![item, presentationSize];
 
     Ok(VideoInfo {
-        duration_ms: cmtime_to_ms(dur),
+        duration_ms: dur.as_millis(),
         width: size.width as u32,
         height: size.height as u32,
     })

@@ -8,6 +8,8 @@
 //! - CoreFoundation for many utilities
 
 pub(crate) mod cg_types;
+#[cfg(any(feature = "audio", feature = "video_player"))]
+pub(crate) mod cm_types;
 mod dispatcher;
 mod display;
 mod document_picker;
