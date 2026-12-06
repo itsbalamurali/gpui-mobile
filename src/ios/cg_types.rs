@@ -71,6 +71,12 @@ impl ObjcCGRect {
     }
 }
 
+impl From<crate::platform_view::PlatformViewBounds> for ObjcCGRect {
+    fn from(b: crate::platform_view::PlatformViewBounds) -> Self {
+        Self::new(b.x as f64, b.y as f64, b.width as f64, b.height as f64)
+    }
+}
+
 // ── CGPoint ───────────────────────────────────────────────────────────────────
 
 /// objc2-encodable mirror of `core_graphics::geometry::CGPoint`.

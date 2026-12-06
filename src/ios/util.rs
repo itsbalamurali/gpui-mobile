@@ -35,3 +35,13 @@ pub(crate) fn ensure_off_main_thread(what: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Refuse a UIKit call made off the main thread, where UIKit aborts the app.
+pub(crate) fn ensure_main_thread(what: &str) -> Result<(), String> {
+    if objc2::MainThreadMarker::new().is_none() {
+        return Err(format!(
+            "Call {what} on the main thread; UIKit is main-thread only"
+        ));
+    }
+    Ok(())
+}
