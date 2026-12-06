@@ -42,11 +42,13 @@ use std::{
     cell::RefCell,
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicPtr, Ordering},
-        mpsc, OnceLock,
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
+        mpsc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
+
+use gpui::FrameRequestSource;
 
 use crate::frame_pacer::FramePacer;
 
@@ -54,11 +56,18 @@ use crate::frame_pacer::FramePacer;
 /// this much latency instead of a frozen app.
 const IDLE_POLL_CAP: Duration = Duration::from_secs(1);
 
-/// The refresh interval the pacer assumes: a frame slower than this stops
-/// waiting for vsyncs, and the clock fallback spaces frames by it. 60 Hz is
-/// the common case; a faster display only makes an overrunning frame wait
-/// one extra vsync before pacing gives way.
-const REFRESH_INTERVAL: Duration = Duration::from_micros(16_667);
+/// Default refresh interval before the display mode reports the real refresh
+/// period (60 Hz).
+const DEFAULT_REFRESH_INTERVAL_NS: u64 = 16_666_667;
+
+/// Current display refresh interval in nanoseconds, updated from the Android
+/// `Display.Mode` on window init, resume, and configuration changes so
+/// 60 / 90 / 120 / 144 Hz and ARR all pace accurately.
+static LIVE_REFRESH_INTERVAL_NS: AtomicU64 = AtomicU64::new(DEFAULT_REFRESH_INTERVAL_NS);
+
+/// Wall-clock `Instant` captured when the most recent `AChoreographer` vsync
+/// callback fired, before waking the main looper.
+static LAST_VSYNC_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 thread_local! {
     /// The loop thread's pacer, installed by [`install`].
@@ -94,6 +103,7 @@ pub(crate) fn install() {
     MAIN_LOOPER.store(looper, Ordering::Release);
 
     let has_choreographer = *VSYNC_THREAD.get_or_init(spawn_vsync_thread);
+    let interval = refresh_interval();
     PACER.with(|slot| {
         if slot.borrow().is_some() {
             return;
@@ -104,14 +114,39 @@ pub(crate) fn install() {
                     POST_REQUESTED.store(true, Ordering::Release);
                     wake_looper(&VSYNC_LOOPER);
                 }),
-                REFRESH_INTERVAL,
+                interval,
             )
         } else {
             log::warn!("frame_source: no AChoreographer available; pacing by clock");
-            FramePacer::with_clock(REFRESH_INTERVAL)
+            FramePacer::with_clock(interval)
         };
         *slot.borrow_mut() = Some(pacer);
     });
+}
+
+/// The active display refresh interval reported by Android's `Display.Mode`.
+pub(crate) fn refresh_interval() -> Duration {
+    Duration::from_nanos(LIVE_REFRESH_INTERVAL_NS.load(Ordering::Relaxed))
+}
+
+/// Seeds the pacer's refresh interval from an Android `Display.Mode` refresh
+/// rate in Hz (clamped to `[24.0, 240.0]`).
+pub(crate) fn set_refresh_rate_hz(hz: f32) {
+    if let Some(interval) = crate::frame_pacer::interval_from_hz(hz) {
+        LIVE_REFRESH_INTERVAL_NS.store(interval.as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Returns the most recent hardware vsync signal timestamp and its source for
+/// `RequestFrameOptions`.
+pub(crate) fn take_vsync_signal() -> (Option<Instant>, FrameRequestSource) {
+    let signal_at = LAST_VSYNC_AT.lock().ok().and_then(|mut slot| slot.take());
+    let source = if VSYNC_THREAD.get().copied().unwrap_or(false) && signal_at.is_some() {
+        FrameRequestSource::NativeCallback
+    } else {
+        FrameRequestSource::LocalSchedule
+    };
+    (signal_at, source)
 }
 
 /// Starts the vsync thread and waits until it reports whether it has a
@@ -172,6 +207,10 @@ unsafe extern "C" fn on_vsync(
     _frame_time_nanos: std::os::raw::c_long,
     _data: *mut std::ffi::c_void,
 ) {
+    let now = Instant::now();
+    if let Ok(mut slot) = LAST_VSYNC_AT.lock() {
+        *slot = Some(now);
+    }
     FRAME_DUE.store(true, Ordering::Release);
     wake_looper(&MAIN_LOOPER);
 }
@@ -190,6 +229,7 @@ fn with_pacer<R>(f: impl FnOnce(&FramePacer) -> R) -> Option<R> {
     PACER.with(|slot| {
         let slot = slot.borrow();
         let pacer = slot.as_ref()?;
+        pacer.set_interval(refresh_interval());
         if FRAME_DUE.swap(false, Ordering::AcqRel) {
             pacer.on_vsync();
         }
