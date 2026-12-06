@@ -70,41 +70,50 @@ pub fn get_player_ptr(id: u32) -> Option<*mut AnyObject> {
 }
 
 pub fn set_url(id: u32, url: &str) -> Result<VideoInfo, String> {
-    // The wait below polls an item status that AVFoundation updates on the
-    // main run loop.
-    crate::ios::util::ensure_off_main_thread("VideoPlayer::set_url")?;
-    with_player(id, |entry| unsafe {
-        let url_str = make_nsstring(url);
-        let nsurl: *mut AnyObject = msg_send![class!(NSURL), URLWithString: url_str];
+    load(id, "VideoPlayer::set_url", || unsafe {
+        let nsurl: *mut AnyObject = msg_send![class!(NSURL), URLWithString: make_nsstring(url)];
         if nsurl.is_null() {
             return Err("Invalid URL".into());
         }
-
-        let item: *mut AnyObject = msg_send![class!(AVPlayerItem), playerItemWithURL: nsurl];
-        let _: () = msg_send![entry.player, replaceCurrentItemWithPlayerItem: item];
-
-        wait_for_item_ready(entry.player)?;
-        get_video_info(entry.player)
+        Ok(nsurl)
     })
 }
 
 pub fn set_file_path(id: u32, path: &str) -> Result<VideoInfo, String> {
-    // The wait below polls an item status that AVFoundation updates on the
-    // main run loop.
-    crate::ios::util::ensure_off_main_thread("VideoPlayer::set_file_path")?;
-    with_player(id, |entry| unsafe {
-        let path_str = make_nsstring(path);
-        let nsurl: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: path_str];
+    load(id, "VideoPlayer::set_file_path", || unsafe {
+        let nsurl: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: make_nsstring(path)];
         if nsurl.is_null() {
             return Err("Invalid file path".into());
         }
-
-        let item: *mut AnyObject = msg_send![class!(AVPlayerItem), playerItemWithURL: nsurl];
-        let _: () = msg_send![entry.player, replaceCurrentItemWithPlayerItem: item];
-
-        wait_for_item_ready(entry.player)?;
-        get_video_info(entry.player)
+        Ok(nsurl)
     })
+}
+
+/// Put the item at `nsurl()` into player `id` and block until it is ready.
+///
+/// The wait polls an item status that AVFoundation updates on the main run
+/// loop, so the main thread is refused. No lock is held during the wait, so
+/// other threads keep using players; the player is retained for the load, so
+/// a `dispose` meanwhile cannot free it. Its own autorelease pool drains
+/// what the load autoreleases, also on a plain thread that has none.
+fn load(
+    id: u32,
+    what: &str,
+    nsurl: impl FnOnce() -> Result<*mut AnyObject, String>,
+) -> Result<VideoInfo, String> {
+    crate::ios::util::ensure_off_main_thread(what)?;
+    let player: *mut AnyObject =
+        with_player(id, |entry| Ok(unsafe { msg_send![entry.player, retain] }))?;
+    let loaded = objc2::rc::autoreleasepool(|_| unsafe {
+        let item: *mut AnyObject = msg_send![class!(AVPlayerItem), playerItemWithURL: nsurl()?];
+        let _: () = msg_send![player, replaceCurrentItemWithPlayerItem: item];
+        wait_for_item_ready(player, item)?;
+        Ok(video_info(item))
+    });
+    unsafe {
+        let _: () = msg_send![player, release];
+    }
+    loaded
 }
 
 pub fn play(id: u32) -> Result<(), String> {
@@ -223,15 +232,15 @@ unsafe fn make_nsstring(s: &str) -> *mut AnyObject {
     crate::ios::util::nsstring(s)
 }
 
-/// Wait (up to 5 seconds) for the current AVPlayerItem to reach ReadyToPlay status.
-unsafe fn wait_for_item_ready(player: *mut AnyObject) -> Result<(), String> {
-    let item: *mut AnyObject = msg_send![player, currentItem];
-    if item.is_null() {
-        return Err("No player item".into());
-    }
-
+/// Wait (up to 5 seconds) for `player`'s AVPlayerItem `item` to reach
+/// ReadyToPlay status; give up at once when a later load replaces it.
+unsafe fn wait_for_item_ready(player: *mut AnyObject, item: *mut AnyObject) -> Result<(), String> {
     // AVPlayerItemStatus: 0 = Unknown, 1 = ReadyToPlay, 2 = Failed
     for _ in 0..100 {
+        let current: *mut AnyObject = msg_send![player, currentItem];
+        if current != item {
+            return Err("Replaced by a later load".into());
+        }
         let status: i64 = msg_send![item, status];
         match status {
             1 => return Ok(()),
@@ -242,19 +251,76 @@ unsafe fn wait_for_item_ready(player: *mut AnyObject) -> Result<(), String> {
     Err("Timed out waiting for AVPlayerItem to become ready".into())
 }
 
-/// Extract video info from the current player item.
-unsafe fn get_video_info(player: *mut AnyObject) -> Result<VideoInfo, String> {
-    let item: *mut AnyObject = msg_send![player, currentItem];
-    if item.is_null() {
-        return Err("No player item".into());
-    }
-
+/// Video info of a ready AVPlayerItem.
+unsafe fn video_info(item: *mut AnyObject) -> VideoInfo {
     let dur: CMTime = msg_send![item, duration];
     let size: ObjcCGSize = msg_send![item, presentationSize];
-
-    Ok(VideoInfo {
+    VideoInfo {
         duration_ms: dur.as_millis(),
         width: size.width as u32,
         height: size.height as u32,
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const VIDEO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/screenshots/demo.mp4");
+
+    /// Starts loading `VIDEO` into a new player on another thread and gives
+    /// the load time to reach its readiness wait.
+    fn start_load() -> (u32, std::thread::JoinHandle<Result<VideoInfo, String>>) {
+        let id = create_player().unwrap();
+        let load = std::thread::spawn(move || set_file_path(id, VIDEO));
+        std::thread::sleep(Duration::from_millis(100));
+        (id, load)
+    }
+
+    #[test]
+    fn a_load_leaves_other_calls_free() {
+        let (id, load) = start_load();
+        let started = Instant::now();
+        let _ = is_playing(id);
+        let waited = started.elapsed();
+        let _ = load.join().unwrap();
+        assert!(
+            waited < Duration::from_millis(500),
+            "is_playing waited {waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_load_replaced_by_a_later_one_ends_at_once() {
+        let id = create_player().unwrap();
+        let first = std::thread::spawn(move || {
+            let result = set_url(id, "http://10.255.255.1/never.mp4");
+            (result, Instant::now())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let replaced_at = Instant::now();
+        let second = std::thread::spawn(move || set_file_path(id, VIDEO));
+        let (result, ended_at) = first.join().unwrap();
+        let _ = second.join().unwrap();
+        let waited = ended_at.duration_since(replaced_at);
+        assert!(
+            waited < Duration::from_millis(500),
+            "first load waited {waited:?}"
+        );
+        assert!(result.unwrap_err().contains("Replaced"));
+    }
+
+    #[test]
+    fn dispose_during_a_load_is_prompt_and_safe() {
+        let (id, load) = start_load();
+        let started = Instant::now();
+        dispose(id).unwrap();
+        let waited = started.elapsed();
+        let _ = load.join().unwrap();
+        assert!(
+            waited < Duration::from_millis(500),
+            "dispose waited {waited:?}"
+        );
+    }
 }

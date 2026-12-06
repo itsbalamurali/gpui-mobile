@@ -18,17 +18,13 @@ extern "C" {}
 
 static REQUEST: request::Slot = request::Slot::new();
 
-fn ensure_background_thread() -> Result<(), String> {
-    crate::ios::util::ensure_off_main_thread("file_selector")
-}
-
 fn set_result_channel() -> Result<request::Request<'static>, String> {
-    ensure_background_thread()?;
+    crate::ios::util::ensure_off_main_thread("file_selector")?;
     REQUEST.begin()
 }
 
 fn set_export_result_channel() -> Result<request::Request<'static>, String> {
-    ensure_background_thread()?;
+    crate::ios::util::ensure_off_main_thread("file_selector")?;
     REQUEST.begin_export()
 }
 
