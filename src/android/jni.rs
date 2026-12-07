@@ -948,7 +948,7 @@ fn active_display<'local>(
     env: &mut jni::Env<'local>,
     activity_obj: &JObject<'local>,
 ) -> Option<JObject<'local>> {
-    if unsafe { ndk_sys::android_get_device_api_level() } >= 30 {
+    if super::window::device_api_level() >= 30 {
         if let Some(d) = call_obj(
             env,
             activity_obj,

@@ -154,6 +154,28 @@ fn load_set_frame_rate_with_change_strategy() -> Option<SetFrameRateWithChangeSt
     })
 }
 
+// `android_get_device_api_level` only exists in libc from API 29. A direct
+// call is a load-time (strong) link, so `dlopen` fails on API < 29 with
+// `cannot locate symbol "android_get_device_api_level"`. Resolve it with
+// `dlsym` instead; when it is missing the device is older than API 29, which
+// has no frame-rate API either, so report 0 (every branch then skips).
+pub(super) fn device_api_level() -> std::ffi::c_int {
+    static API_LEVEL: OnceLock<std::ffi::c_int> = OnceLock::new();
+    *API_LEVEL.get_or_init(|| {
+        let symbol = load_libandroid_symbol(b"android_get_device_api_level\0");
+        if symbol.is_null() {
+            0
+        } else {
+            let get_api_level = unsafe {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> std::ffi::c_int>(
+                    symbol,
+                )
+            };
+            unsafe { get_api_level() }
+        }
+    })
+}
+
 /// Request the display's native max refresh rate from the native window when
 /// the platform exposes the API, and seed the frame pacer with the active rate.
 ///
@@ -171,7 +193,7 @@ fn request_high_frame_rate(window: &NativeWindow) {
         _ => FALLBACK_HIGH_FRAME_RATE,
     };
 
-    let api_level = unsafe { ndk_sys::android_get_device_api_level() };
+    let api_level = device_api_level();
     let native_window = window.ptr().as_ptr();
 
     let status = if api_level >= 31 {
