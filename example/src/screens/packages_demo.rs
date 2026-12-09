@@ -361,9 +361,10 @@ pub fn render(router: &Router, cx: &mut gpui::Context<Router>) -> impl IntoEleme
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(|_this, _, _, cx| {
-                                        let _ = gpui_mobile::packages::share::share_text(
+                                        let _ = gpui_mobile::packages::share::share_text_with_title(
                                             "Hello from GPUI!",
                                             Some("GPUI Demo"),
+                                            Some("Share from GPUI"),
                                         );
                                         cx.notify();
                                     }),
