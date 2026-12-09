@@ -113,7 +113,7 @@ ndk-sys     = "0.6"
 accesskit_android = { version = "=0.7.5", features = ["embedded-dex"] }
 
 # Activity glue layer
-android-activity = { version = "0.6", features = ["native-activity"] }
+android-activity = { version = "0.6.1", features = ["native-activity"] }
 
 # Logging to logcat
 android_logger = "0.15"
