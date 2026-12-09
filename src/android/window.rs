@@ -1284,6 +1284,9 @@ pub struct AndroidPlatformWindow {
     ime_input_callback:
         Arc<Mutex<Box<dyn FnMut(gpui::PlatformInput) -> DispatchEventResult + Send>>>,
     title: String,
+    /// AccessKit's Android adapter, once `a11y_init` has attached it to the
+    /// activity's content view (see `a11y.rs`).
+    a11y: RefCell<Option<accesskit_android::InjectingAdapter>>,
 }
 
 impl AndroidPlatformWindow {
@@ -1295,12 +1298,20 @@ impl AndroidPlatformWindow {
             input_handler: Rc::new(RefCell::new(None)),
             ime_input_callback: Arc::new(Mutex::new(Box::new(|_| DispatchEventResult::default()))),
             title: String::new(),
+            a11y: RefCell::new(None),
         }
     }
 
     /// Access the underlying `AndroidWindow`.
     pub fn inner(&self) -> &Arc<AndroidWindow> {
         &self.window
+    }
+
+    /// Tells the accessibility bridge the window's size in physical pixels: the
+    /// bounds of the tree's root node (see `a11y::with_root_bounds`).
+    fn a11y_record_root_size(&self) {
+        let size = self.window.physical_size();
+        super::a11y::set_root_size(f64::from(size.width.0), f64::from(size.height.0));
     }
 }
 
@@ -1415,6 +1426,23 @@ impl PlatformWindow for AndroidPlatformWindow {
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         self.input_handler.borrow_mut().take()
+    }
+
+    fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+        // Drop the old adapter first: its drop (uninstalling the delegate) and
+        // the new adapter's install are both posted to the UI thread, in this
+        // order. A new adapter finding the old delegate still on the view panics.
+        drop(self.a11y.borrow_mut().take());
+        self.a11y_record_root_size();
+        *self.a11y.borrow_mut() = super::a11y::install(callbacks);
+    }
+
+    fn a11y_tree_update(&self, tree_update: gpui::accesskit::TreeUpdate) {
+        self.a11y_record_root_size();
+        if let Some(adapter) = self.a11y.borrow_mut().as_mut() {
+            // The root node needs the window's bounds (see `with_root_bounds`).
+            adapter.update_if_active(|| super::a11y::with_root_bounds(tree_update));
+        }
     }
 
     fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
