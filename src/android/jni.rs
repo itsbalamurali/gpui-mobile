@@ -806,6 +806,9 @@ pub fn run_event_loop(app: &AndroidApp) {
         // 4. ConfigChanged
         if CONFIG_CHANGED_PENDING.swap(false, Ordering::Relaxed) {
             log::debug!("deferred: ConfigChanged");
+            if let Some((active_hz, _)) = query_display_refresh_rates() {
+                super::frame_source::set_refresh_rate_hz(active_hz);
+            }
             if let Some(platform) = PLATFORM.get() {
                 platform.notify_keyboard_layout_change();
                 let is_dark = query_night_mode_via_jni();
@@ -836,6 +839,9 @@ pub fn run_event_loop(app: &AndroidApp) {
         // 6. Resume / foreground
         if RESUME_PENDING.swap(false, Ordering::Relaxed) {
             log::info!("deferred: Resume (iter={})", iteration);
+            if let Some((active_hz, _)) = query_display_refresh_rates() {
+                super::frame_source::set_refresh_rate_hz(active_hz);
+            }
             if let Some(platform) = PLATFORM.get() {
                 platform.did_become_active();
                 if let Some(win) = platform.primary_window() {
@@ -921,6 +927,132 @@ pub fn run_event_loop(app: &AndroidApp) {
     }
 
     log::info!("run_event_loop: exiting main loop");
+}
+
+fn call_obj<'local>(
+    env: &mut jni::Env<'local>,
+    target: &JObject<'local>,
+    name: &jni::strings::JNIStr,
+    sig: jni::signature::MethodSignature<'_, '_>,
+) -> Option<JObject<'local>> {
+    match env.call_method(target, name, sig, &[]).and_then(|v| v.l()) {
+        Ok(obj) if !obj.is_null() => Some(obj),
+        Ok(_) => None,
+        Err(_) => {
+            env.exception_clear();
+            None
+        }
+    }
+}
+
+fn active_display<'local>(
+    env: &mut jni::Env<'local>,
+    activity_obj: &JObject<'local>,
+) -> Option<JObject<'local>> {
+    if super::window::device_api_level() >= 30 {
+        if let Some(d) = call_obj(
+            env,
+            activity_obj,
+            jni::jni_str!("getDisplay"),
+            jni::jni_sig!("()Landroid/view/Display;"),
+        ) {
+            return Some(d);
+        }
+    }
+    let wm = call_obj(
+        env,
+        activity_obj,
+        jni::jni_str!("getWindowManager"),
+        jni::jni_sig!("()Landroid/view/WindowManager;"),
+    )?;
+    call_obj(
+        env,
+        &wm,
+        jni::jni_str!("getDefaultDisplay"),
+        jni::jni_sig!("()Landroid/view/Display;"),
+    )
+}
+
+fn display_mode_spec(env: &mut jni::Env<'_>, mode: &JObject<'_>) -> Option<(i32, i32, f32)> {
+    let w = env
+        .call_method(
+            mode,
+            jni::jni_str!("getPhysicalWidth"),
+            jni::jni_sig!("()I"),
+            &[],
+        )
+        .and_then(|v| v.i())
+        .map_err(|_| env.exception_clear())
+        .ok()?;
+    let h = env
+        .call_method(
+            mode,
+            jni::jni_str!("getPhysicalHeight"),
+            jni::jni_sig!("()I"),
+            &[],
+        )
+        .and_then(|v| v.i())
+        .map_err(|_| env.exception_clear())
+        .ok()?;
+    let hz = env
+        .call_method(
+            mode,
+            jni::jni_str!("getRefreshRate"),
+            jni::jni_sig!("()F"),
+            &[],
+        )
+        .and_then(|v| v.f())
+        .map_err(|_| env.exception_clear())
+        .ok()?;
+    Some((w, h, hz))
+}
+
+/// Queries the active display's `(current_hz, max_supported_hz)` at the
+/// current physical resolution via JNI. Uses `Activity.getDisplay()` on
+/// API 30 (accurate on foldables and multi-display devices) with a fallback
+/// to `WindowManager.getDefaultDisplay()` on API 26–29. Returns `None` if
+/// unavailable.
+pub(crate) fn query_display_refresh_rates() -> Option<(f32, f32)> {
+    with_env(|env| {
+        let activity_obj = activity(env)?;
+        let display = active_display(env, &activity_obj).ok_or("no active display")?;
+        let current = call_obj(
+            env,
+            &display,
+            jni::jni_str!("getMode"),
+            jni::jni_sig!("()Landroid/view/Display$Mode;"),
+        )
+        .ok_or("getMode returned null")?;
+        let (cur_w, cur_h, cur_hz) = display_mode_spec(env, &current).ok_or("mode query failed")?;
+        let mut max_hz = cur_hz;
+        if let Some(modes_obj) = call_obj(
+            env,
+            &display,
+            jni::jni_str!("getSupportedModes"),
+            jni::jni_sig!("()[Landroid/view/Display$Mode;"),
+        ) {
+            if let Ok(modes) = env.cast_local::<jni::objects::JObjectArray<'_>>(modes_obj) {
+                for ix in 0..modes.len(env).unwrap_or(0) {
+                    let Ok(mode) = modes.get_element(env, ix) else {
+                        env.exception_clear();
+                        continue;
+                    };
+                    if mode.is_null() {
+                        continue;
+                    }
+                    if let Some((w, h, hz)) = display_mode_spec(env, &mode) {
+                        if w == cur_w && h == cur_h && hz > max_hz {
+                            max_hz = hz;
+                        }
+                    }
+                }
+            } else {
+                env.exception_clear();
+            }
+        }
+        Ok((cur_hz, max_hz))
+    })
+    .ok()
 }
 
 /// System-bar and display-cutout insets of the Activity window, in physical

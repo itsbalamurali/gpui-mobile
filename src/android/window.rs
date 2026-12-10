@@ -35,9 +35,9 @@
 use anyhow::{Context as _, Result};
 use futures::channel::oneshot;
 use gpui::{
-    self, AtlasKey, AtlasTile, Capslock, DispatchEventResult, FrameRequestSource, GpuSpecs,
-    Modifiers, PlatformAtlas, PlatformDisplay, PlatformInputHandler, PlatformWindow, PromptButton,
-    PromptLevel, RequestFrameOptions, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    self, AtlasKey, AtlasTile, Capslock, DispatchEventResult, GpuSpecs, Modifiers, PlatformAtlas,
+    PlatformDisplay, PlatformInputHandler, PlatformWindow, PromptButton, PromptLevel,
+    RequestFrameOptions, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
     WindowVisibility,
 };
 use gpui_wgpu::{wgpu, GpuContext, WgpuRenderer, WgpuSurfaceConfig};
@@ -99,7 +99,7 @@ type SetFrameRateWithChangeStrategyFn =
 
 const DEFAULT_FRAME_RATE_COMPATIBILITY: i8 = 0;
 const ONLY_IF_SEAMLESS: i8 = 0;
-const HIGH_FRAME_RATE: f32 = 120.0;
+const FALLBACK_HIGH_FRAME_RATE: f32 = 120.0;
 
 // Resolve an optional libandroid symbol at runtime.
 //
@@ -109,6 +109,22 @@ const HIGH_FRAME_RATE: f32 = 120.0;
 // nicer wrappers — reintroducing a static link would crash on pre-API-30.
 fn load_libandroid_symbol(name: &[u8]) -> *mut c_void {
     debug_assert_eq!(name.last().copied(), Some(0));
+    static LIBANDROID: OnceLock<usize> = OnceLock::new();
+    let handle = *LIBANDROID.get_or_init(|| {
+        let ptr = unsafe {
+            libc::dlopen(
+                b"libandroid.so\0".as_ptr().cast(),
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            )
+        };
+        ptr as usize
+    }) as *mut c_void;
+    if !handle.is_null() {
+        let sym = unsafe { libc::dlsym(handle, name.as_ptr().cast()) };
+        if !sym.is_null() {
+            return sym;
+        }
+    }
     unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast()) }
 }
 
@@ -138,37 +154,67 @@ fn load_set_frame_rate_with_change_strategy() -> Option<SetFrameRateWithChangeSt
     })
 }
 
-/// Request 120 Hz refresh rate from the native window when the platform exposes the API.
+// `android_get_device_api_level` only exists in libc from API 29. A direct
+// call is a load-time (strong) link, so `dlopen` fails on API < 29 with
+// `cannot locate symbol "android_get_device_api_level"`. Resolve it with
+// `dlsym` instead; when it is missing the device is older than API 29, which
+// has no frame-rate API either, so report 0 (every branch then skips).
+pub(super) fn device_api_level() -> std::ffi::c_int {
+    static API_LEVEL: OnceLock<std::ffi::c_int> = OnceLock::new();
+    *API_LEVEL.get_or_init(|| {
+        let symbol = load_libandroid_symbol(b"android_get_device_api_level\0");
+        if symbol.is_null() {
+            0
+        } else {
+            let get_api_level = unsafe {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> std::ffi::c_int>(
+                    symbol,
+                )
+            };
+            unsafe { get_api_level() }
+        }
+    })
+}
+
+/// Request the display's native max refresh rate from the native window when
+/// the platform exposes the API, and seed the frame pacer with the active rate.
 ///
 /// The NDK entry points are resolved with `dlsym` so this library still loads
 /// on pre-API-30/31 devices where the symbols do not exist.
 fn request_high_frame_rate(window: &NativeWindow) {
-    let api_level = unsafe { ndk_sys::android_get_device_api_level() };
+    let target_hz = match super::jni::query_display_refresh_rates() {
+        Some((active_hz, max_hz)) if max_hz.is_finite() && max_hz > 0.0 => {
+            super::frame_source::set_refresh_rate_hz(active_hz);
+            log::info!(
+                "Display refresh rate: active={active_hz:.2} Hz, max_supported={max_hz:.2} Hz"
+            );
+            max_hz
+        }
+        _ => FALLBACK_HIGH_FRAME_RATE,
+    };
+
+    let api_level = device_api_level();
     let native_window = window.ptr().as_ptr();
 
     let status = if api_level >= 31 {
         load_set_frame_rate_with_change_strategy().map(|set_frame_rate| unsafe {
             set_frame_rate(
                 native_window,
-                HIGH_FRAME_RATE,
+                target_hz,
                 DEFAULT_FRAME_RATE_COMPATIBILITY,
                 ONLY_IF_SEAMLESS,
             )
         })
     } else if api_level >= 30 {
         load_set_frame_rate().map(|set_frame_rate| unsafe {
-            set_frame_rate(
-                native_window,
-                HIGH_FRAME_RATE,
-                DEFAULT_FRAME_RATE_COMPATIBILITY,
-            )
+            set_frame_rate(native_window, target_hz, DEFAULT_FRAME_RATE_COMPATIBILITY)
         })
     } else {
         None
     };
 
     match status {
-        Some(0) => log::info!("Requested 120 Hz frame rate"),
+        Some(0) => log::info!("Requested {target_hz:.2} Hz native window frame rate"),
         Some(status) => log::warn!("ANativeWindow_setFrameRate* failed with status {status}"),
         None => log::debug!("Skipping high frame rate request on API {api_level}"),
     }
@@ -1537,12 +1583,13 @@ impl PlatformWindow for AndroidPlatformWindow {
             // A freshly attached surface has an empty swapchain; repaint in full.
             let surface_new = force_render_once.swap(false, std::sync::atomic::Ordering::AcqRel);
 
+            let (signal_at, signal_source) = super::frame_source::take_vsync_signal();
             let mut cb = send_callback.lock();
             cb(RequestFrameOptions {
                 require_presentation: false,
                 force_render: text_dirty || surface_new,
-                signal_at: None,
-                signal_source: FrameRequestSource::default(),
+                signal_at,
+                signal_source,
             });
         });
     }

@@ -248,7 +248,7 @@ impl PlatformDisplay for AndroidDisplay {
     }
 
     fn refresh_interval(&self) -> Option<Duration> {
-        None
+        Some(super::frame_source::refresh_interval())
     }
 }
 

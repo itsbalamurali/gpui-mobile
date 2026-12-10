@@ -33,6 +33,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Converts a positive, finite display refresh rate in Hz into a frame
+/// interval, returning `None` for non-positive or non-finite values.
+pub(crate) fn interval_from_hz(hz: f32) -> Option<Duration> {
+    if !hz.is_finite() || hz <= 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(1.0 / f64::from(hz))
+        .ok()
+        .filter(|d| !d.is_zero())
+}
+
 /// Posts one vsync callback that will call [`FramePacer::on_vsync`].
 pub(crate) type PostVsync = Box<dyn Fn()>;
 
@@ -42,7 +53,7 @@ pub(crate) struct FramePacer {
     /// The display's refresh interval: how long a frame may take before the
     /// next one stops waiting for a vsync, and the spacing of the fallback
     /// clock.
-    interval: Duration,
+    interval: Cell<Duration>,
     /// A vsync callback is posted and has not fired yet.
     posted: Cell<bool>,
     /// A vsync fired (or the fallback clock ran out) and the frame it owes has
@@ -61,7 +72,7 @@ impl FramePacer {
     pub(crate) fn with_vsync(post_vsync: PostVsync, interval: Duration) -> Self {
         Self {
             post_vsync: Some(post_vsync),
-            interval,
+            interval: Cell::new(interval),
             posted: Cell::new(false),
             due: Cell::new(false),
             fallback_due_at: Cell::new(None),
@@ -73,11 +84,19 @@ impl FramePacer {
     pub(crate) fn with_clock(interval: Duration) -> Self {
         Self {
             post_vsync: None,
-            interval,
+            interval: Cell::new(interval),
             posted: Cell::new(false),
             due: Cell::new(false),
             fallback_due_at: Cell::new(None),
             last_frame_at: Cell::new(None),
+        }
+    }
+
+    /// Updates the display's refresh interval (e.g. when switching between
+    /// 60 Hz, 90 Hz and 120 Hz modes or under Adaptive Refresh Rate).
+    pub(crate) fn set_interval(&self, interval: Duration) {
+        if !interval.is_zero() {
+            self.interval.set(interval);
         }
     }
 
@@ -89,10 +108,11 @@ impl FramePacer {
         if self.posted.get() || self.due.get() || self.fallback_due_at.get().is_some() {
             return;
         }
+        let interval = self.interval.get();
         let interval_elapsed = self
             .last_frame_at
             .get()
-            .is_none_or(|last| now.duration_since(last) >= self.interval);
+            .is_none_or(|last| now.duration_since(last) >= interval);
         match &self.post_vsync {
             Some(_) if interval_elapsed => self.due.set(true),
             Some(post) => {
@@ -100,10 +120,7 @@ impl FramePacer {
                 post();
             }
             None => {
-                let earliest = self
-                    .last_frame_at
-                    .get()
-                    .map_or(now, |last| last + self.interval);
+                let earliest = self.last_frame_at.get().map_or(now, |last| last + interval);
                 self.fallback_due_at.set(Some(earliest.max(now)));
             }
         }
@@ -329,5 +346,83 @@ mod tests {
         pacer.schedule(t0 + Duration::from_millis(5));
         assert!(pacer.take_frame(t0 + Duration::from_millis(5)));
         assert!(!pacer.take_frame(t0 + Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn set_interval_adapts_overrun_threshold_and_ignores_zero() {
+        let now = Instant::now();
+        let (pacer, posts) = vsync_pacer_after_frame(now);
+
+        // Switch from 16 ms (60 Hz) to 8 ms (120 Hz): a 9 ms frame now counts as an overrun.
+        pacer.set_interval(Duration::from_millis(8));
+        pacer.set_interval(Duration::ZERO);
+        pacer.schedule(now + Duration::from_millis(9));
+        assert_eq!(
+            posts.get(),
+            0,
+            "overran the 8 ms interval so it is due immediately"
+        );
+        assert!(pacer.take_frame(now + Duration::from_millis(9)));
+
+        // Switch back to 16 ms (60 Hz): a 9 ms frame now waits for the next vsync.
+        pacer.set_interval(Duration::from_millis(16));
+        pacer.schedule(now + Duration::from_millis(18));
+        assert_eq!(
+            posts.get(),
+            1,
+            "inside the 16 ms interval so it posts a vsync callback"
+        );
+    }
+
+    #[test]
+    fn set_interval_updates_clock_fallback_spacing() {
+        let pacer = FramePacer::with_clock(Duration::from_millis(16));
+        let t0 = Instant::now();
+
+        pacer.schedule(t0);
+        assert!(pacer.take_frame(t0));
+
+        pacer.set_interval(Duration::from_millis(8));
+        pacer.schedule(t0 + Duration::from_millis(2));
+        assert_eq!(
+            pacer.poll_timeout(t0 + Duration::from_millis(2)),
+            Some(Duration::from_millis(6))
+        );
+        assert!(!pacer.take_frame(t0 + Duration::from_millis(7)));
+        assert!(pacer.take_frame(t0 + Duration::from_millis(8)));
+    }
+
+    #[test]
+    fn interval_from_hz_converts_and_rejects_invalid_rates() {
+        assert_eq!(interval_from_hz(1.0), Some(Duration::from_secs(1)));
+        assert_eq!(interval_from_hz(10.0), Some(Duration::from_millis(100)));
+        assert_eq!(
+            interval_from_hz(59.94),
+            Some(Duration::from_nanos(16_683_350))
+        );
+        assert_eq!(
+            interval_from_hz(60.0),
+            Some(Duration::from_nanos(16_666_667))
+        );
+        assert_eq!(
+            interval_from_hz(90.0),
+            Some(Duration::from_nanos(11_111_111))
+        );
+        assert_eq!(
+            interval_from_hz(120.0),
+            Some(Duration::from_nanos(8_333_333))
+        );
+        assert_eq!(
+            interval_from_hz(144.0),
+            Some(Duration::from_nanos(6_944_444))
+        );
+        assert_eq!(
+            interval_from_hz(360.0),
+            Some(Duration::from_nanos(2_777_778))
+        );
+
+        for invalid in [0.0, -60.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(interval_from_hz(invalid), None, "rejected {invalid}");
+        }
     }
 }
