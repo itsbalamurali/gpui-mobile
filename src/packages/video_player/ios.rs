@@ -1,5 +1,6 @@
 use super::VideoInfo;
-use objc2::encode::{Encode, Encoding, RefEncode};
+use crate::ios::cg_types::ObjcCGSize;
+use crate::ios::cm_types::CMTime;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use std::collections::HashMap;
@@ -69,39 +70,50 @@ pub fn get_player_ptr(id: u32) -> Option<*mut AnyObject> {
 }
 
 pub fn set_url(id: u32, url: &str) -> Result<VideoInfo, String> {
-    with_player(id, |entry| unsafe {
-        let url_str = make_nsstring(url);
-        let nsurl: *mut AnyObject = msg_send![class!(NSURL), URLWithString: url_str];
+    load(id, "VideoPlayer::set_url", || unsafe {
+        let nsurl: *mut AnyObject = msg_send![class!(NSURL), URLWithString: make_nsstring(url)];
         if nsurl.is_null() {
-            let _: () = msg_send![url_str, release];
             return Err("Invalid URL".into());
         }
-
-        let item: *mut AnyObject = msg_send![class!(AVPlayerItem), playerItemWithURL: nsurl];
-        let _: () = msg_send![entry.player, replaceCurrentItemWithPlayerItem: item];
-        let _: () = msg_send![url_str, release];
-
-        wait_for_item_ready(entry.player)?;
-        get_video_info(entry.player)
+        Ok(nsurl)
     })
 }
 
 pub fn set_file_path(id: u32, path: &str) -> Result<VideoInfo, String> {
-    with_player(id, |entry| unsafe {
-        let path_str = make_nsstring(path);
-        let nsurl: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: path_str];
+    load(id, "VideoPlayer::set_file_path", || unsafe {
+        let nsurl: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: make_nsstring(path)];
         if nsurl.is_null() {
-            let _: () = msg_send![path_str, release];
             return Err("Invalid file path".into());
         }
-
-        let item: *mut AnyObject = msg_send![class!(AVPlayerItem), playerItemWithURL: nsurl];
-        let _: () = msg_send![entry.player, replaceCurrentItemWithPlayerItem: item];
-        let _: () = msg_send![path_str, release];
-
-        wait_for_item_ready(entry.player)?;
-        get_video_info(entry.player)
+        Ok(nsurl)
     })
+}
+
+/// Put the item at `nsurl()` into player `id` and block until it is ready.
+///
+/// The wait polls an item status that AVFoundation updates on the main run
+/// loop, so the main thread is refused. No lock is held during the wait, so
+/// other threads keep using players; the player is retained for the load, so
+/// a `dispose` meanwhile cannot free it. Its own autorelease pool drains
+/// what the load autoreleases, also on a plain thread that has none.
+fn load(
+    id: u32,
+    what: &str,
+    nsurl: impl FnOnce() -> Result<*mut AnyObject, String>,
+) -> Result<VideoInfo, String> {
+    crate::ios::util::ensure_off_main_thread(what)?;
+    let player: *mut AnyObject =
+        with_player(id, |entry| Ok(unsafe { msg_send![entry.player, retain] }))?;
+    let loaded = objc2::rc::autoreleasepool(|_| unsafe {
+        let item: *mut AnyObject = msg_send![class!(AVPlayerItem), playerItemWithURL: nsurl()?];
+        let _: () = msg_send![player, replaceCurrentItemWithPlayerItem: item];
+        wait_for_item_ready(player, item)?;
+        Ok(video_info(item))
+    });
+    unsafe {
+        let _: () = msg_send![player, release];
+    }
+    loaded
 }
 
 pub fn play(id: u32) -> Result<(), String> {
@@ -125,7 +137,7 @@ pub fn pause(id: u32) -> Result<(), String> {
 pub fn seek(id: u32, position_ms: u64) -> Result<(), String> {
     with_player(id, |entry| {
         unsafe {
-            let time = make_cmtime(position_ms);
+            let time = CMTime::from_millis(position_ms);
             let _: () = msg_send![entry.player, seekToTime: time];
         }
         Ok(())
@@ -170,7 +182,7 @@ pub fn set_looping(id: u32, looping: bool) -> Result<(), String> {
 pub fn position(id: u32) -> Result<u64, String> {
     with_player(id, |entry| unsafe {
         let time: CMTime = msg_send![entry.player, currentTime];
-        Ok(cmtime_to_ms(time))
+        Ok(time.as_millis())
     })
 }
 
@@ -181,7 +193,7 @@ pub fn duration(id: u32) -> Result<u64, String> {
             return Err("No current item".into());
         }
         let dur: CMTime = msg_send![item, duration];
-        Ok(cmtime_to_ms(dur))
+        Ok(dur.as_millis())
     })
 }
 
@@ -191,7 +203,7 @@ pub fn video_size(id: u32) -> Result<(u32, u32), String> {
         if item.is_null() {
             return Err("No current item".into());
         }
-        let size: CGSize = msg_send![item, presentationSize];
+        let size: ObjcCGSize = msg_send![item, presentationSize];
         Ok((size.width as u32, size.height as u32))
     })
 }
@@ -216,90 +228,19 @@ pub fn dispose(id: u32) -> Result<(), String> {
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-/// CMTime layout as used by AVFoundation.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct CMTime {
-    value: i64,
-    timescale: i32,
-    flags: u32,
-    epoch: i64,
-}
-
-unsafe impl Encode for CMTime {
-    const ENCODING: Encoding = Encoding::Struct(
-        "CMTime",
-        &[
-            Encoding::LongLong,
-            Encoding::Int,
-            Encoding::UInt,
-            Encoding::LongLong,
-        ],
-    );
-}
-
-unsafe impl RefEncode for CMTime {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
-}
-
-/// CGSize layout.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct CGSize {
-    width: f64,
-    height: f64,
-}
-
-unsafe impl Encode for CGSize {
-    const ENCODING: Encoding = Encoding::Struct("CGSize", &[Encoding::Double, Encoding::Double]);
-}
-
-unsafe impl RefEncode for CGSize {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
-}
-
-/// CMTime flag indicating a valid time.
-const CMTIME_FLAGS_VALID: u32 = 1;
-/// CMTime flag indicating positive infinity.
-const CMTIME_FLAGS_POSITIVE_INFINITY: u32 = 4;
-
-/// Create a CMTime from milliseconds.
-fn make_cmtime(ms: u64) -> CMTime {
-    CMTime {
-        value: ms as i64,
-        timescale: 1000,
-        flags: CMTIME_FLAGS_VALID,
-        epoch: 0,
-    }
-}
-
-/// Convert a CMTime to milliseconds.
-fn cmtime_to_ms(time: CMTime) -> u64 {
-    if time.flags & CMTIME_FLAGS_VALID == 0 {
-        return 0;
-    }
-    if time.flags & CMTIME_FLAGS_POSITIVE_INFINITY != 0 {
-        return 0;
-    }
-    if time.timescale <= 0 {
-        return 0;
-    }
-    ((time.value as f64 / time.timescale as f64) * 1000.0).max(0.0) as u64
-}
-
 unsafe fn make_nsstring(s: &str) -> *mut AnyObject {
     crate::ios::util::nsstring(s)
 }
 
-/// Wait (up to 5 seconds) for the current AVPlayerItem to reach ReadyToPlay status.
-unsafe fn wait_for_item_ready(player: *mut AnyObject) -> Result<(), String> {
-    let item: *mut AnyObject = msg_send![player, currentItem];
-    if item.is_null() {
-        return Err("No player item".into());
-    }
-
+/// Wait (up to 5 seconds) for `player`'s AVPlayerItem `item` to reach
+/// ReadyToPlay status; give up at once when a later load replaces it.
+unsafe fn wait_for_item_ready(player: *mut AnyObject, item: *mut AnyObject) -> Result<(), String> {
     // AVPlayerItemStatus: 0 = Unknown, 1 = ReadyToPlay, 2 = Failed
     for _ in 0..100 {
+        let current: *mut AnyObject = msg_send![player, currentItem];
+        if current != item {
+            return Err("Replaced by a later load".into());
+        }
         let status: i64 = msg_send![item, status];
         match status {
             1 => return Ok(()),
@@ -310,19 +251,76 @@ unsafe fn wait_for_item_ready(player: *mut AnyObject) -> Result<(), String> {
     Err("Timed out waiting for AVPlayerItem to become ready".into())
 }
 
-/// Extract video info from the current player item.
-unsafe fn get_video_info(player: *mut AnyObject) -> Result<VideoInfo, String> {
-    let item: *mut AnyObject = msg_send![player, currentItem];
-    if item.is_null() {
-        return Err("No player item".into());
-    }
-
+/// Video info of a ready AVPlayerItem.
+unsafe fn video_info(item: *mut AnyObject) -> VideoInfo {
     let dur: CMTime = msg_send![item, duration];
-    let size: CGSize = msg_send![item, presentationSize];
-
-    Ok(VideoInfo {
-        duration_ms: cmtime_to_ms(dur),
+    let size: ObjcCGSize = msg_send![item, presentationSize];
+    VideoInfo {
+        duration_ms: dur.as_millis(),
         width: size.width as u32,
         height: size.height as u32,
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const VIDEO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/screenshots/demo.mp4");
+
+    /// Starts loading `VIDEO` into a new player on another thread and gives
+    /// the load time to reach its readiness wait.
+    fn start_load() -> (u32, std::thread::JoinHandle<Result<VideoInfo, String>>) {
+        let id = create_player().unwrap();
+        let load = std::thread::spawn(move || set_file_path(id, VIDEO));
+        std::thread::sleep(Duration::from_millis(100));
+        (id, load)
+    }
+
+    #[test]
+    fn a_load_leaves_other_calls_free() {
+        let (id, load) = start_load();
+        let started = Instant::now();
+        let _ = is_playing(id);
+        let waited = started.elapsed();
+        let _ = load.join().unwrap();
+        assert!(
+            waited < Duration::from_millis(500),
+            "is_playing waited {waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_load_replaced_by_a_later_one_ends_at_once() {
+        let id = create_player().unwrap();
+        let first = std::thread::spawn(move || {
+            let result = set_url(id, "http://10.255.255.1/never.mp4");
+            (result, Instant::now())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let replaced_at = Instant::now();
+        let second = std::thread::spawn(move || set_file_path(id, VIDEO));
+        let (result, ended_at) = first.join().unwrap();
+        let _ = second.join().unwrap();
+        let waited = ended_at.duration_since(replaced_at);
+        assert!(
+            waited < Duration::from_millis(500),
+            "first load waited {waited:?}"
+        );
+        assert!(result.unwrap_err().contains("Replaced"));
+    }
+
+    #[test]
+    fn dispose_during_a_load_is_prompt_and_safe() {
+        let (id, load) = start_load();
+        let started = Instant::now();
+        dispose(id).unwrap();
+        let waited = started.elapsed();
+        let _ = load.join().unwrap();
+        assert!(
+            waited < Duration::from_millis(500),
+            "dispose waited {waited:?}"
+        );
+    }
 }

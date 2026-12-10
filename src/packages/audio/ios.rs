@@ -1,5 +1,5 @@
 use super::{LoopMode, PlayerState};
-use objc2::encode::{Encode, Encoding, RefEncode};
+use crate::ios::cm_types::CMTime;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use std::collections::HashMap;
@@ -163,7 +163,7 @@ pub fn stop(id: u32) -> Result<(), String> {
         unsafe {
             let _: () = msg_send![entry.player, pause];
             // Seek to beginning
-            let zero = cmtime_make(0, 1);
+            let zero = CMTime::from_millis(0);
             let _: () = msg_send![entry.player, seekToTime: zero];
         }
         entry.started = false;
@@ -177,7 +177,7 @@ pub fn seek(id: u32, position_ms: u64) -> Result<(), String> {
             return Err("No audio source set".into());
         }
         unsafe {
-            let time = cmtime_make(position_ms as i64, 1000);
+            let time = CMTime::from_millis(position_ms);
             let _: () = msg_send![entry.player, seekToTime: time];
         }
         Ok(())
@@ -244,8 +244,7 @@ pub fn get_position(id: u32) -> Result<u64, String> {
         }
         unsafe {
             let time: CMTime = msg_send![entry.player, currentTime];
-            let ms = cmtime_to_ms(time);
-            Ok(if ms < 0 { 0 } else { ms as u64 })
+            Ok(time.as_millis())
         }
     })
 }
@@ -291,10 +290,10 @@ pub fn get_state(id: u32) -> Result<PlayerState, String> {
 
             // Check if we're at the end
             let current: CMTime = msg_send![entry.player, currentTime];
-            let current_ms = cmtime_to_ms(current);
-            let duration_ms = get_duration_from_player(entry.player) as i64;
+            let current_ms = current.as_millis();
+            let duration_ms = get_duration_from_player(entry.player);
 
-            if duration_ms > 0 && current_ms >= duration_ms - 50 {
+            if duration_ms > 0 && current_ms >= duration_ms.saturating_sub(50) {
                 Ok(PlayerState::Completed)
             } else {
                 Ok(PlayerState::Paused)
@@ -314,56 +313,6 @@ pub fn dispose(id: u32) -> Result<(), String> {
         }
     });
     Ok(())
-}
-
-// ── CoreMedia time helpers ──────────────────────────────────────────────────
-
-/// CMTime struct layout (matches CoreMedia's C struct).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct CMTime {
-    value: i64,
-    timescale: i32,
-    flags: u32,
-    epoch: i64,
-}
-
-unsafe impl Encode for CMTime {
-    const ENCODING: Encoding = Encoding::Struct(
-        "CMTime",
-        &[
-            Encoding::LongLong,
-            Encoding::Int,
-            Encoding::UInt,
-            Encoding::LongLong,
-        ],
-    );
-}
-
-unsafe impl RefEncode for CMTime {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
-}
-
-/// CMTimeMake(value, timescale) — construct a CMTime.
-fn cmtime_make(value: i64, timescale: i32) -> CMTime {
-    // Call the CoreMedia C function directly.
-    extern "C" {
-        fn CMTimeMake(value: i64, timescale: i32) -> CMTime;
-    }
-    unsafe { CMTimeMake(value, timescale) }
-}
-
-/// Convert a CMTime to milliseconds.
-fn cmtime_to_ms(time: CMTime) -> i64 {
-    // kCMTimeFlags_Valid = 1
-    if time.flags & 1 == 0 || time.timescale == 0 {
-        return 0;
-    }
-    // kCMTimeFlags_PositiveInfinity = 4, kCMTimeFlags_NegativeInfinity = 8
-    if time.flags & (4 | 8) != 0 {
-        return 0;
-    }
-    (time.value * 1000) / time.timescale as i64
 }
 
 // ── ObjC string/URL helpers ─────────────────────────────────────────────────
@@ -398,10 +347,5 @@ unsafe fn get_duration_from_player(player: *mut AnyObject) -> u64 {
         return 0;
     }
     let duration: CMTime = msg_send![item, duration];
-    let ms = cmtime_to_ms(duration);
-    if ms < 0 {
-        0
-    } else {
-        ms as u64
-    }
+    duration.as_millis()
 }

@@ -118,7 +118,10 @@ macro_rules! encode_xyz_struct {
     ($name:ident) => {
         unsafe impl Encode for $name {
             const ENCODING: Encoding = Encoding::Struct(
-                stringify!($name),
+                // CoreMotion declares these as anonymous `typedef struct`s, so
+                // the runtime encodes them as `{?=ddd}`; a named struct fails
+                // objc2's debug-build check.
+                "?",
                 &[Encoding::Double, Encoding::Double, Encoding::Double],
             );
         }
@@ -168,4 +171,16 @@ unsafe fn get_motion_manager() -> *mut AnyObject {
         manager as usize
     });
     *ptr as *mut AnyObject
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xyz_structs_encode_as_the_runtime_reports() {
+        assert!(CMAcceleration::ENCODING.equivalent_to_str("{?=ddd}"));
+        assert!(CMRotationRate::ENCODING.equivalent_to_str("{?=ddd}"));
+        assert!(CMMagneticField::ENCODING.equivalent_to_str("{?=ddd}"));
+    }
 }

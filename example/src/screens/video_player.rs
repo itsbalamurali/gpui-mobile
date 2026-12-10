@@ -1,6 +1,7 @@
 //! Video player screen with playback controls, seek bar, volume & speed.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{div, prelude::*, px, rgb};
@@ -57,7 +58,13 @@ thread_local! {
     pub(crate) static VIDEO_STATE: RefCell<VideoState> = RefCell::new(VideoState::default());
 }
 
+/// Bumped by every load and by leaving the screen, so a load that finds it
+/// changed when it completes knows it was abandoned. Outside `VideoState`, so
+/// `reset_state` cannot rewind it.
+static LOAD_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 pub fn reset_state() {
+    LOAD_GENERATION.fetch_add(1, Ordering::Relaxed);
     VIDEO_STATE.with(|s| {
         let mut st = s.borrow_mut();
         // Hide surface before dropping player
@@ -73,8 +80,11 @@ pub fn reset_state() {
 
 /// Called when navigating away from this screen — pauses playback and hides the native surface.
 pub fn dismiss() {
+    LOAD_GENERATION.fetch_add(1, Ordering::Relaxed);
     VIDEO_STATE.with(|s| {
         let mut st = s.borrow_mut();
+        // A running load is abandoned; it drops its player when it completes.
+        st.loading = false;
         // Pause playback so audio doesn't continue in background
         if let Some(ref p) = st.player {
             let _ = p.pause();
@@ -707,8 +717,13 @@ fn load_video(index: usize, cx: &mut gpui::Context<Router>) {
     // Initialize media session on first use
     let _ = media_session::init();
 
-    VIDEO_STATE.with(|s| {
+    let player = VIDEO_STATE.with(|s| {
         let mut st = s.borrow_mut();
+        // One load at a time: the running one holds the player.
+        if st.loading {
+            return None;
+        }
+        let generation = LOAD_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
         st.current_video = index;
         st.loading = true;
         st.error = None;
@@ -717,49 +732,75 @@ fn load_video(index: usize, cx: &mut gpui::Context<Router>) {
         st.video_width = 0;
         st.video_height = 0;
 
-        // Create player if needed
-        if st.player.is_none() {
-            match VideoPlayer::new() {
-                Ok(p) => st.player = Some(p),
+        // Create player if needed. Its view is removed here, on the main
+        // thread: while the player is out, `dismiss` cannot reach it.
+        st.surface_visible = false;
+        match st.player.take() {
+            Some(mut p) => {
+                // Replacing the item keeps the player's rate, so the new
+                // video would start on its own, even after the user left.
+                let _ = p.pause();
+                let _ = p.hide_surface();
+                Some((p, generation))
+            }
+            None => match VideoPlayer::new() {
+                Ok(p) => Some((p, generation)),
                 Err(e) => {
                     st.error = Some(format!("Failed to create player: {}", e));
                     st.loading = false;
-                    return;
+                    None
                 }
-            }
-        }
-
-        let vol = st.volume;
-        let spd = st.speed;
-        let lp = st.looping;
-        if let Some(player) = st.player.take() {
-            match player.set_url(url) {
-                Ok(info) => {
-                    st.duration_ms = info.duration_ms;
-                    st.video_width = info.width;
-                    st.video_height = info.height;
-                    st.loading = false;
-                    let _ = player.set_volume(vol);
-                    let _ = player.set_speed(spd);
-                    let _ = player.set_looping(lp);
-                    let _ = player.play();
-                    st.surface_visible = true;
-
-                    // Update media session
-                    let _ = media_session::set_metadata(title, "GPUI Video", info.duration_ms);
-                    let _ = media_session::set_playback_state(true, 0, spd);
-                }
-                Err(e) => {
-                    st.error = Some(format!("Failed to load: {}", e));
-                    st.loading = false;
-                }
-            }
-            st.player = Some(player);
+            },
         }
     });
-
-    start_position_polling(cx);
     cx.notify();
+    let Some((player, generation)) = player else {
+        return;
+    };
+
+    // `set_url` blocks until the video is ready, which on iOS can only happen
+    // off the main thread; the rest, the surface included, stays on it.
+    let load = cx.background_executor().spawn(async move {
+        let loaded = player.set_url(url);
+        (player, loaded)
+    });
+    cx.spawn(async move |this, cx| {
+        let (player, loaded) = load.await;
+        let _ = this.update(cx, |_, cx| {
+            if LOAD_GENERATION.load(Ordering::Relaxed) != generation {
+                // The screen was left during the load: drop the player, which
+                // disposes it, instead of playing it on another screen.
+                drop(player);
+                return;
+            }
+            VIDEO_STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.loading = false;
+                match loaded {
+                    Ok(info) => {
+                        st.duration_ms = info.duration_ms;
+                        st.video_width = info.width;
+                        st.video_height = info.height;
+                        let _ = player.set_volume(st.volume);
+                        let _ = player.set_speed(st.speed);
+                        let _ = player.set_looping(st.looping);
+                        let _ = player.play();
+                        st.surface_visible = true;
+
+                        // Update media session
+                        let _ = media_session::set_metadata(title, "GPUI Video", info.duration_ms);
+                        let _ = media_session::set_playback_state(true, 0, st.speed);
+                    }
+                    Err(e) => st.error = Some(format!("Failed to load: {}", e)),
+                }
+                st.player = Some(player);
+            });
+            // Polling stops while the player is out for the load.
+            start_position_polling(cx);
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 fn start_position_polling(cx: &mut gpui::Context<Router>) {

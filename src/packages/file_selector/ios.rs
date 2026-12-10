@@ -18,24 +18,13 @@ extern "C" {}
 
 static REQUEST: request::Slot = request::Slot::new();
 
-fn ensure_background_thread() -> Result<(), String> {
-    let main: Bool = unsafe { msg_send![class!(NSThread), isMainThread] };
-    if main.as_bool() {
-        return Err(
-            "Call file_selector off the main thread; synchronous UIKit wait cannot block the main run loop"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 fn set_result_channel() -> Result<request::Request<'static>, String> {
-    ensure_background_thread()?;
+    crate::ios::util::ensure_off_main_thread("file_selector")?;
     REQUEST.begin()
 }
 
 fn set_export_result_channel() -> Result<request::Request<'static>, String> {
-    ensure_background_thread()?;
+    crate::ios::util::ensure_off_main_thread("file_selector")?;
     REQUEST.begin_export()
 }
 
