@@ -39,6 +39,43 @@ listener that tells Rust when a client connects or the last one leaves. A host t
 extend it needs the same two pieces; without them accessibility stays off and a warning is
 logged.
 
+## Android Java sources
+
+Several packages call into small Java helper classes in the `dev.gpui.mobile`
+package. They ship with the crate:
+
+- Each package keeps its own helpers in `src/packages/<name>/java/`, for
+  example `src/packages/clipboard/java/dev/gpui/mobile/GpuiClipboard.java`.
+- Classes used by the core or by more than one package (`GpuiActivity`,
+  `GpuiInputActivity`, `GpuiPathPicker`, `GpuiPickerActivity`,
+  `GpuiPlatformView`) are in `src/android/java/`.
+
+An app adds the `java` folder of each package it enables to its Gradle source
+set.
+
+It also adds `src/android/java` when it uses the shared classes. These
+packages need it: `file_selector` and `image_picker` (for
+`GpuiPickerActivity`), and `camera`, `video_player`, `webview` and `maps`
+(their views are created by `GpuiPlatformView`). So does any app that uses
+`GpuiActivity` as its activity.
+
+`src/android/java` compiles on its own. It finds `GpuiMediaSession`,
+`GpuiVideoPlayer` and `GpuiCamera` by name at runtime, so the `media_session`,
+`video_player` and `camera` folders are needed only when the app uses that
+package.
+
+With the `clipboard` feature on, for example:
+
+```kotlin
+android {
+    sourceSets {
+        getByName("main") {
+            java.directories.add("<path to gpui-mobile>/src/packages/clipboard/java")
+        }
+    }
+}
+```
+
 ## Quick Start
 
 ### Prerequisites

@@ -11,6 +11,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.webkit.WebChromeClient;
 import android.widget.FrameLayout;
+import java.lang.reflect.InvocationTargetException;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -206,7 +207,11 @@ public class GpuiPlatformView {
             Log.w(TAG, "Invalid player_id in creation params");
         }
 
-        return GpuiVideoPlayer.createVideoSurface(activity, playerId);
+        // GpuiVideoPlayer ships with the video_player package's java folder, which
+        // an app may leave out, so it is looked up by name instead of referenced at
+        // compile time.
+        return createPackageView(activity, "GpuiVideoPlayer", "createVideoSurface",
+                playerId, "video_player");
     }
 
     /**
@@ -251,7 +256,34 @@ public class GpuiPlatformView {
             Log.w(TAG, "Invalid session_id in creation params");
         }
 
-        return GpuiCamera.createPreviewSurface(activity, sessionId);
+        // GpuiCamera ships with the camera package's java folder, which an app may
+        // leave out, so it is looked up by name instead of referenced at compile time.
+        return createPackageView(activity, "GpuiCamera", "createPreviewSurface",
+                sessionId, "camera");
+    }
+
+    /**
+     * Call {@code static View <method>(Activity, int)} on a helper class that lives in
+     * a package's java folder, looked up by name because the app may not include it.
+     * Falls back to an empty FrameLayout if the class is missing or the call fails.
+     *
+     * @param packageDir Folder name under src/packages/ that holds the class
+     */
+    private static View createPackageView(Activity activity, String className, String method,
+            int id, String packageDir) {
+        try {
+            Class<?> cls = Class.forName("dev.gpui.mobile." + className);
+            return (View) cls.getMethod(method, Activity.class, int.class)
+                    .invoke(null, activity, id);
+        } catch (ClassNotFoundException e) {
+            Log.w(TAG, className + " not found: add src/packages/" + packageDir
+                    + "/java to the app's Java sources");
+        } catch (ReflectiveOperationException e) {
+            Throwable cause = e instanceof InvocationTargetException && e.getCause() != null
+                    ? e.getCause() : e;
+            Log.e(TAG, className + "." + method + " failed", cause);
+        }
+        return new FrameLayout(activity);
     }
 
     /**
