@@ -1044,7 +1044,10 @@ impl Platform for AndroidPlatform {
     }
 
     fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
-        self.state.lock().text_system.clone()
+        // An unknown family resolves to Roboto instead of panicking in GPUI.
+        Arc::new(super::system_font_fallback::SystemFontFallback(
+            self.state.lock().text_system.clone(),
+        ))
     }
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {

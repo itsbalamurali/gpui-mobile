@@ -62,7 +62,9 @@ futures      = "0.3"
 raw-window-handle = "0.6"
 
 # ── GPUI core crate (provides Platform trait, event types, geometry, etc.) ───
-gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
+# Official Zed `gpui` from crates.io. `gpui_wgpu` below is the official
+# `gpui_renderer_wgpu` crate, renamed here so the source paths stay short.
+gpui = { version = "=0.3.0", default-features = false }
 
 # ── iOS ──────────────────────────────────────────────────────────────────────
 
@@ -79,15 +81,15 @@ uuid                = { version = "1", features = ["v4", "v5"] }
 block2              = "0.6"
 
 # wgpu renderer (Metal backend on iOS/Android)
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.12", features = ["font-kit"] }
-wgpu = "29.0.4"
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0", features = ["font-kit"] }
+wgpu = "31.0.1"
 
 # Text / font stack
 pathfinder_geometry = "0.5"
 smallvec            = { version = "1.6", features = ["union", "const_new"] }
 
-# font-kit (same registry package as gpui-pre-wgpu)
-font-kit = { package = "zed-font-kit", version = "0.14.1-zed" }
+# font-kit (same registry package as gpui_renderer_wgpu uses)
+font-kit = { package = "zed-font-kit", version = "=0.3.0" }
 
 # ── Android ──────────────────────────────────────────────────────────────────
 
@@ -108,7 +110,7 @@ ndk-sys     = "0.6"
 # (dev.accesskit.android.Delegate) inside the crate, so no Java source or
 # Gradle change is needed. It uses jni 0.21 (re-exported), not 0.22 above.
 # Pinned to 0.7.5: it needs accesskit ^0.24.1, which fits the accesskit 0.24
-# that gpui-pre depends on (0.9 needs accesskit 0.25, so the two would not
+# that gpui 0.3.0 depends on (0.9 needs accesskit 0.25, so the two would not
 # share one `TreeUpdate` type).
 accesskit_android = { version = "=0.7.5", features = ["embedded-dex"] }
 
@@ -120,7 +122,7 @@ android_logger = "0.15"
 
 # wgpu renderer (Vulkan backend on Android)
 # Android uses Cosmic Text and system fonts; font-kit pulls in desktop Fontconfig.
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.12" }
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
 
 # rustc-hash is required by the PlatformKeyboardMapper trait signature
 rustc-hash = "2"
@@ -129,7 +131,7 @@ uuid       = { version = "1", features = ["v5"] }
 # ── dev ──────────────────────────────────────────────────────────────────────
 
 [dev-dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false, features = ["test-support"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 
 # ── profiles ─────────────────────────────────────────────────────────────────
 
