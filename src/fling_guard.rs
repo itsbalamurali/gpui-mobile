@@ -2,13 +2,14 @@
 //!
 //! GPUI's touch recognizer stops scroll momentum when a new contact begins
 //! and treats that contact as a pan from its first pixel — but, up to
-//! gpui-pre 0.3.5, it also locks the contact to the axis of the fling it
-//! stopped. A quick sideways swipe (across a wide table, or just across text:
-//! momentum starts on any fast release) followed by a swipe up therefore
-//! produced only horizontal deltas, and the page looked frozen until the
-//! finger lifted. The fix belongs in the recognizer (zed#64239: the caught
-//! fling's axis is the new contact's own); this guard is what the platform
-//! can do about it until that reaches a release.
+//! gpui-pre 0.3.5 (an older snapshot of GPUI, before the official crates), it
+//! also locks the contact to the axis of the fling it stopped. A quick
+//! sideways swipe (across a wide table, or just across text: momentum starts
+//! on any fast release) followed by a swipe up therefore produced only
+//! horizontal deltas, and the page looked frozen until the finger lifted. The
+//! fix belongs in the recognizer (zed#64239: the caught fling's axis is the
+//! new contact's own); gpui 0.3.0 has it (`TouchGestureState::Caught`), and the
+//! guard stays for what the recognizer still does with a caught contact.
 //!
 //! The same catch also swallows control drags: a contact that catches a
 //! fling is never offered as a touch drag, so a scrollbar thumb — visible only

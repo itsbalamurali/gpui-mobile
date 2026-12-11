@@ -13,7 +13,7 @@
 //! gpui_ios_request_frame(ptr)  // called every CADisplayLink tick; returns whether GPUI wants another
 //! ```
 
-use gpui::{App, AppContext, Application, RequestFrameOptions, WindowOptions};
+use gpui::{App, AppContext, Application, RequestFrameOptions, TaskExt as _, WindowOptions};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -577,7 +577,9 @@ pub fn run_app() {
                 },
                 |_, cx| cx.new(|_| gpui::Empty),
             )
-            .expect("Failed to open default window");
+            // `open_window` returns a `Task`; dropping a pending one cancels
+            // the request, so detach it and log a failure.
+            .detach_and_log_err(cx);
             cx.activate(true);
         }
     });

@@ -12,11 +12,12 @@
 //!
 //! ## Integration with GPUI
 //!
-//! This crate depends on the `gpui-pre` snapshot (imported as `gpui`) for all
-//! core types: `Platform`, `PlatformWindow`, `PlatformDisplay`, `Pixels`,
-//! `DevicePixels`, `Size`, `Point`, `Bounds`, event types, text system traits,
-//! etc. It also depends on `gpui-pre-wgpu` for the GPU renderer (`WgpuRenderer`)
-//! and text system (`CosmicTextSystem`) on both platforms.
+//! This crate depends on the official Zed `gpui` crate (0.3.0, from crates.io)
+//! for all core types: `Platform`, `PlatformWindow`, `PlatformDisplay`,
+//! `Pixels`, `DevicePixels`, `Size`, `Point`, `Bounds`, event types, text
+//! system traits, etc. It also depends on `gpui_renderer_wgpu` (imported as
+//! `gpui_wgpu`) for the GPU renderer (`WgpuRenderer`) and text system
+//! (`CosmicTextSystem`) on both platforms.
 //!
 //! ## iOS
 //!
