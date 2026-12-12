@@ -128,7 +128,7 @@ pub struct AndroidDispatcher {
     /// Background thread-pool.
     pool: ThreadPool,
     /// Delayed background tasks sorted by due time.
-    delayed: Mutex<Vec<DelayedTask>>,
+    delayed: Mutex<VecDeque<DelayedTask>>,
     /// Set to `true` once `shutdown()` is called.
     shutdown: AtomicBool,
 }
@@ -166,7 +166,7 @@ impl AndroidDispatcher {
             main_queue: Mutex::new(VecDeque::new()),
             looper,
             pool: ThreadPool::new(pool_threads),
-            delayed: Mutex::new(Vec::new()),
+            delayed: Mutex::new(VecDeque::new()),
             shutdown: AtomicBool::new(false),
         });
 
@@ -190,7 +190,7 @@ impl AndroidDispatcher {
             main_queue: Mutex::new(VecDeque::new()),
             looper: std::ptr::null_mut(), // no real looper in headless mode
             pool: ThreadPool::new(pool_threads),
-            delayed: Mutex::new(Vec::new()),
+            delayed: Mutex::new(VecDeque::new()),
             shutdown: AtomicBool::new(false),
         })
     }
@@ -222,8 +222,14 @@ impl AndroidDispatcher {
         if self.shutdown.load(Ordering::Relaxed) {
             return;
         }
-        self.main_queue.lock().push_back(task);
-        self.wake_looper();
+        let mut queue = self.main_queue.lock();
+        let wake = queue.is_empty();
+        queue.push_back(task);
+        drop(queue);
+        // The first task wakes the loop, which drains the entire queue.
+        if wake {
+            self.wake_looper();
+        }
     }
 
     /// Enqueue a task on the **background** thread-pool.
@@ -247,20 +253,26 @@ impl AndroidDispatcher {
         }
         let due = Instant::now() + delay;
         let mut delayed = self.delayed.lock();
-        delayed.push(DelayedTask {
-            due,
-            task: Box::new(f),
-        });
-        // Keep sorted by ascending due time.
-        delayed.sort_by_key(|d| d.due);
+        // Insert after equal deadlines to preserve dispatch order.
+        let index = delayed.partition_point(|entry| entry.due <= due);
+        delayed.insert(
+            index,
+            DelayedTask {
+                due,
+                task: Box::new(f),
+            },
+        );
         drop(delayed);
-        self.wake_looper();
+        // A later deadline cannot shorten the loop's current wait.
+        if index == 0 {
+            self.wake_looper();
+        }
     }
 
     /// When the earliest delayed task is due, so the main loop can sleep
     /// until then instead of polling `tick()` blindly.
     pub fn next_delayed_due(&self) -> Option<Instant> {
-        self.delayed.lock().first().map(|d| d.due)
+        self.delayed.lock().front().map(|d| d.due)
     }
 
     /// Interrupts a main loop blocked on the looper so it drains the main
@@ -283,8 +295,8 @@ impl AndroidDispatcher {
         let mut ready: Vec<BoxedTask> = Vec::new();
         {
             let mut delayed = self.delayed.lock();
-            while delayed.first().map(|d| d.due <= now).unwrap_or(false) {
-                ready.push(delayed.remove(0).task);
+            while delayed.front().is_some_and(|entry| entry.due <= now) {
+                ready.push(delayed.pop_front().unwrap().task);
             }
         }
         for task in ready {
@@ -347,20 +359,9 @@ impl PlatformDispatcher for AndroidDispatcher {
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
-        if self.shutdown.load(Ordering::Relaxed) {
-            return;
-        }
-        let due = Instant::now() + duration;
-        let mut delayed = self.delayed.lock();
-        delayed.push(DelayedTask {
-            due,
-            task: Box::new(move || {
-                runnable.run();
-            }),
+        AndroidDispatcher::dispatch_after(self, duration, move || {
+            runnable.run();
         });
-        delayed.sort_by_key(|d| d.due);
-        drop(delayed);
-        self.wake_looper();
     }
 
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
@@ -417,6 +418,22 @@ mod tests {
 
         dispatcher.tick();
         assert!(!ran.load(Ordering::Relaxed), "task should not run yet");
+    }
+
+    #[test]
+    fn earlier_timer_preempts_a_long_wait_without_running_later_tasks() {
+        let dispatcher = AndroidDispatcher::new_headless();
+        let (send, receive) = std::sync::mpsc::channel();
+        dispatcher.dispatch_after(Duration::from_secs(60), || {});
+        let first = dispatcher.next_delayed_due().unwrap();
+        dispatcher.dispatch_after(Duration::from_secs(90), || {});
+        assert_eq!(dispatcher.next_delayed_due(), Some(first));
+
+        dispatcher.dispatch_after(Duration::ZERO, move || send.send(()).unwrap());
+        assert!(dispatcher.next_delayed_due().unwrap() < first);
+        dispatcher.tick();
+        receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(dispatcher.next_delayed_due(), Some(first));
     }
 
     /// Main-thread tasks wait in the queue until the loop flushes it, and a
