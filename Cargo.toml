@@ -80,7 +80,7 @@ block2              = "0.6"
 
 # wgpu renderer (Metal backend on iOS/Android)
 gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.12", features = ["font-kit"] }
-wgpu = "29.0.4"
+wgpu = "31.0.0"
 
 # Text / font stack
 pathfinder_geometry = "0.5"
