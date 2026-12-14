@@ -14,6 +14,21 @@
 #import "gpui_ios.h"
 #endif
 
+// Lets a ProMotion iPhone run a display link above 60 Hz. This needs
+// CADisableMinimumFrameDurationOnPhone in Info.plist; the system clamps the
+// range to what the display supports, so 120 is the fallback when no window
+// scene exists yet.
+static void GPUIPreferMaximumFrameRate(CADisplayLink *link) {
+    NSInteger maxFPS = 120;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            maxFPS = ((UIWindowScene *)scene).screen.maximumFramesPerSecond;
+            break;
+        }
+    }
+    link.preferredFrameRateRange = CAFrameRateRangeMake(60, maxFPS, maxFPS);
+}
+
 #ifndef USE_GPUI_RUST
 // Fallback Metal view for when GPUI is not linked
 @interface GPUIMetalView : UIView
@@ -106,6 +121,7 @@
     ]];
 
     self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(render)];
+    GPUIPreferMaximumFrameRate(self.displayLink);
     [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 
     NSLog(@"GPUI iOS Fallback Mode Started");
@@ -172,6 +188,7 @@ static void GPUIResumeFrames(void *context);
         // whether it wants another; the link is paused in between and resumed
         // by the waker, so an idle screen costs no CPU.
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(renderFrame)];
+        GPUIPreferMaximumFrameRate(self.displayLink);
         [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
         gpui_ios_set_frame_waker(self.gpuiWindow, GPUIResumeFrames, (__bridge void *)self);
         NSLog(@"CADisplayLink started for GPUI rendering");
@@ -212,6 +229,7 @@ static void GPUIResumeFrames(void *context) {
     // Resume display link when coming to foreground
     if (!self.displayLink && self.gpuiWindow) {
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(renderFrame)];
+        GPUIPreferMaximumFrameRate(self.displayLink);
         [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
         gpui_ios_set_frame_waker(self.gpuiWindow, GPUIResumeFrames, (__bridge void *)self);
     }

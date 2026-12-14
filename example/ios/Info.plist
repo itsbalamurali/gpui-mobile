@@ -45,6 +45,8 @@
     </array>
     <key>UIStatusBarHidden</key>
     <false />
+    <key>CADisableMinimumFrameDurationOnPhone</key>
+    <true />
     <key>UIRequiresFullScreen</key>
     <true />
     <key>NSAppTransportSecurity</key>

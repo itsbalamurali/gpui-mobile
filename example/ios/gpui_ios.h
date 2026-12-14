@@ -80,6 +80,14 @@ void gpui_ios_handle_touch(void* window_ptr, void* touch_ptr, void* event_ptr);
 /// link on false and resume it from the waker; a host that ticks every vsync
 /// may ignore the return value. A NULL window_ptr returns false: there is no
 /// window to draw, so a pausing host stays paused until it registers a real one.
+///
+/// The host owns the frame rate. To render at 120 Hz on ProMotion iPhones, set
+/// preferredFrameRateRange on the display link (for example
+/// CAFrameRateRangeMake(60, max, max) with max from
+/// UIScreen.maximumFramesPerSecond) and add
+/// CADisableMinimumFrameDurationOnPhone = YES to the app's Info.plist; without
+/// the key iPhones are capped at 60 Hz.
+///
 /// The window_ptr should be the value returned by gpui_ios_get_window().
 bool gpui_ios_request_frame(void* window_ptr);
 
