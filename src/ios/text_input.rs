@@ -32,6 +32,65 @@ pub(super) unsafe fn configure_keyboard_traits(
     }
 }
 
+/// The `UIKeyboardType` value of a [`crate::KeyboardType`].
+pub(super) fn ui_keyboard_type(keyboard_type: crate::KeyboardType) -> isize {
+    use crate::KeyboardType;
+    match keyboard_type {
+        KeyboardType::Default => 0,      // UIKeyboardTypeDefault
+        KeyboardType::EmailAddress => 7, // UIKeyboardTypeEmailAddress
+        KeyboardType::Phone => 5,        // UIKeyboardTypePhonePad
+        KeyboardType::NumberPad => 4,    // UIKeyboardTypeNumberPad
+        KeyboardType::URL => 3,          // UIKeyboardTypeURL
+        KeyboardType::Decimal => 8,      // UIKeyboardTypeDecimalPad
+    }
+}
+
+/// Configure the keyboard type, secure entry and return key of the native text
+/// view from what a field asks for. When the view is already the first responder
+/// the keyboard is reloaded, since UIKit reads the traits only when it is made.
+///
+/// Sent like [`configure_keyboard_traits`] sends its setters: `setSecureTextEntry:`
+/// takes a BOOL and `setReturnKeyType:` an NSInteger.
+///
+/// # Safety
+/// `view` must be a live UITextView, accessed on the UIKit main thread.
+pub(super) unsafe fn configure_field_traits(
+    view: *mut objc2::runtime::AnyObject,
+    keyboard_type: crate::KeyboardType,
+    secure: bool,
+    action: gpui::TextInputAction,
+) {
+    use gpui::TextInputAction;
+    // UIReturnKeyType values.
+    let return_key: isize = match action {
+        TextInputAction::Go => 1,
+        TextInputAction::Next => 4,
+        TextInputAction::Search => 6,
+        TextInputAction::Send => 7,
+        TextInputAction::Done => 9,
+        _ => 0,
+    };
+    let send_int: unsafe extern "C-unwind" fn(
+        *mut objc2::runtime::AnyObject,
+        objc2::runtime::Sel,
+        isize,
+    ) = unsafe { std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn()) };
+    let send_bool: unsafe extern "C-unwind" fn(
+        *mut objc2::runtime::AnyObject,
+        objc2::runtime::Sel,
+        bool,
+    ) = unsafe { std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn()) };
+    unsafe {
+        configure_keyboard_traits(view, ui_keyboard_type(keyboard_type));
+        send_bool(view, objc2::sel!(setSecureTextEntry:), secure);
+        send_int(view, objc2::sel!(setReturnKeyType:), return_key);
+        let first_responder: bool = objc2::msg_send![view, isFirstResponder];
+        if first_responder {
+            let _: () = objc2::msg_send![view, reloadInputViews];
+        }
+    }
+}
+
 /// NSRange uses UTF-16 code units, matching GPUI's platform input handler.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

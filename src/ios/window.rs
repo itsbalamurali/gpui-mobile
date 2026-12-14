@@ -1062,15 +1062,7 @@ impl IosWindow {
     pub fn show_keyboard_with_type(&self, keyboard_type: crate::KeyboardType) {
         log::info!("GPUI iOS: Showing keyboard (type={:?})", keyboard_type);
         unsafe {
-            use crate::KeyboardType;
-            let kb_type: isize = match keyboard_type {
-                KeyboardType::Default => 0,      // UIKeyboardTypeDefault
-                KeyboardType::EmailAddress => 7, // UIKeyboardTypeEmailAddress
-                KeyboardType::Phone => 5,        // UIKeyboardTypePhonePad
-                KeyboardType::NumberPad => 4,    // UIKeyboardTypeNumberPad
-                KeyboardType::URL => 3,          // UIKeyboardTypeURL
-                KeyboardType::Decimal => 8,      // UIKeyboardTypeDecimalPad
-            };
+            let kb_type = super::text_input::ui_keyboard_type(keyboard_type);
             log::info!(
                 "GPUI iOS: text_input_view={:p}, setKeyboardType: {}",
                 self.text_input_view,
@@ -1090,6 +1082,44 @@ impl IosWindow {
                 afterDelay: 0.0_f64
             ];
             log::info!("GPUI iOS: show_keyboard_with_type done");
+        }
+    }
+
+    /// Show the software keyboard with the traits the text input view already
+    /// has (see [`set_keyboard_input`](Self::set_keyboard_input)).
+    ///
+    /// Deferred like `show_keyboard_with_type`.
+    pub fn show_keyboard_as_configured(&self) {
+        if self.text_input_view.is_null() {
+            return;
+        }
+        unsafe {
+            let _: () = msg_send![self.text_input_view,
+                performSelector: sel!(becomeFirstResponder),
+                withObject: ptr::null::<AnyObject>(),
+                afterDelay: 0.0_f64
+            ];
+        }
+    }
+
+    /// Set what the focused field asks of the keyboard: its type, secure entry
+    /// and return key. A keyboard that is already up is reloaded in place.
+    pub fn set_keyboard_input(
+        &self,
+        keyboard_type: crate::KeyboardType,
+        secure: bool,
+        action: gpui::TextInputAction,
+    ) {
+        if self.text_input_view.is_null() {
+            return;
+        }
+        unsafe {
+            super::text_input::configure_field_traits(
+                self.text_input_view,
+                keyboard_type,
+                secure,
+                action,
+            );
         }
     }
 
@@ -1433,6 +1463,14 @@ impl PlatformWindow for IosWindow {
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
         *self.input_handler.borrow_mut() = Some(input_handler);
+    }
+
+    fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
+        match change {
+            gpui::TextInputStateChange::FocusGained => self.show_keyboard_as_configured(),
+            gpui::TextInputStateChange::FocusLost => self.hide_keyboard(),
+            _ => {}
+        }
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
