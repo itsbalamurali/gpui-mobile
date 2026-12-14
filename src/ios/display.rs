@@ -67,7 +67,11 @@ impl IosDisplay {
 
 impl PlatformDisplay for IosDisplay {
     fn refresh_interval(&self) -> Option<Duration> {
-        None
+        // `maximumFramesPerSecond` is an NSInteger: 60 on most iPhones, 120 on
+        // ProMotion models. It is the display's maximum, which is what GPUI
+        // expects from a variable refresh rate display.
+        let max_fps: isize = unsafe { msg_send![self.screen, maximumFramesPerSecond] };
+        (max_fps > 0).then(|| Duration::from_secs_f64(1.0 / max_fps as f64))
     }
 
     fn id(&self) -> DisplayId {
