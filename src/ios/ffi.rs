@@ -293,6 +293,7 @@ pub extern "C" fn gpui_ios_handle_touch(
     window.handle_touch(
         touch_ptr as *mut objc2::runtime::AnyObject,
         event_ptr as *mut objc2::runtime::AnyObject,
+        super::window::touch_clock_now(),
     );
 }
 
