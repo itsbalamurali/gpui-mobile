@@ -973,6 +973,11 @@ impl AndroidPlatform {
         self.state.lock().dispatcher.next_delayed_due()
     }
 
+    /// The event loop must not block while foreground tasks are queued.
+    pub(crate) fn has_main_thread_tasks(&self) -> bool {
+        self.state.lock().dispatcher.has_main_thread_tasks()
+    }
+
     /// Drain all pending main-thread tasks synchronously.
     ///
     /// The main loop calls this each time the looper wakes it; headless tests
