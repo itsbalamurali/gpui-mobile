@@ -1391,6 +1391,22 @@ impl HasDisplayHandle for AndroidPlatformWindow {
     }
 }
 
+/// Extract printable text from a `KeyDown` event without shortcut modifiers.
+fn key_down_text(event: &gpui::PlatformInput) -> Option<&str> {
+    let gpui::PlatformInput::KeyDown(key_down) = event else {
+        return None;
+    };
+    let mods = &key_down.keystroke.modifiers;
+    if mods.control || mods.alt || mods.platform || mods.function {
+        return None;
+    }
+    let key_char = key_down.keystroke.key_char.as_deref()?;
+    if key_char.is_empty() || key_char.chars().any(char::is_control) {
+        return None;
+    }
+    Some(key_char)
+}
+
 impl PlatformWindow for AndroidPlatformWindow {
     fn on_display_changed(&self, _: Box<dyn FnMut() + 'static>) {
         // No-op: display changes are handled by the system on Android.
@@ -1606,7 +1622,28 @@ impl PlatformWindow for AndroidPlatformWindow {
                     super::text_input::drain(&input_handler, &mut callback);
                     super::text_input::finish_composition(&input_handler);
                 }
-                callback(event)
+                let key_text = key_down_text(&event).map(str::to_owned);
+                let result = callback(event);
+                if result.propagate {
+                    if let Some(text) = key_text {
+                        if input_handler.borrow().is_some() {
+                            super::text_input::finish_composition(&input_handler);
+                            let handler = input_handler.borrow_mut().take();
+                            if let Some(mut handler) = handler {
+                                handler.replace_text_in_range(None, &text);
+                                let mut slot = input_handler.borrow_mut();
+                                if slot.is_none() {
+                                    *slot = Some(handler);
+                                }
+                            }
+                            return DispatchEventResult {
+                                propagate: false,
+                                default_prevented: true,
+                            };
+                        }
+                    }
+                }
+                result
             },
         );
         // Bridge AndroidWindow touch/key callbacks → gpui::PlatformInput.
@@ -2425,5 +2462,63 @@ mod tests {
         assert_eq!(ids[0], ids[2]);
         assert_ne!(ids[0], ids[3]);
         assert_ne!(ids[1], ids[3]);
+    }
+
+    #[test]
+    fn key_down_text_accepts_printable_and_rejects_controls_or_shortcuts() {
+        let key_down = |key: &str, key_char: Option<&str>, modifiers| {
+            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    modifiers,
+                    key: key.into(),
+                    key_char: key_char.map(Into::into),
+                },
+                is_held: false,
+                prefer_character_input: true,
+            })
+        };
+
+        assert_eq!(
+            key_down_text(&key_down("1", Some("1"), gpui::Modifiers::none())),
+            Some("1")
+        );
+        assert_eq!(
+            key_down_text(&key_down("a", Some("a"), gpui::Modifiers::none())),
+            Some("a")
+        );
+        assert_eq!(
+            key_down_text(&key_down("1", Some("!"), gpui::Modifiers::shift())),
+            Some("!")
+        );
+        assert_eq!(
+            key_down_text(&key_down("å", Some("å"), gpui::Modifiers::none())),
+            Some("å")
+        );
+        assert_eq!(
+            key_down_text(&key_down("c", Some("c"), gpui::Modifiers::control())),
+            None
+        );
+        assert_eq!(
+            key_down_text(&key_down("a", Some("a"), gpui::Modifiers::alt())),
+            None
+        );
+        assert_eq!(
+            key_down_text(&key_down("enter", Some("\n"), gpui::Modifiers::none())),
+            None
+        );
+        assert_eq!(
+            key_down_text(&key_down("backspace", None, gpui::Modifiers::none())),
+            None
+        );
+        assert_eq!(
+            key_down_text(&gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke {
+                    modifiers: gpui::Modifiers::none(),
+                    key: "1".into(),
+                    key_char: Some("1".into()),
+                },
+            })),
+            None
+        );
     }
 }
