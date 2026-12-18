@@ -222,6 +222,7 @@ pub fn find_app_class<'local>(
             env.exception_clear();
             let msg = format!("getClassLoader failed: {e}");
             log::error!("find_app_class({class_name}): {msg}");
+            report_jni_error(&format!("find_app_class({class_name}): {msg}"));
             msg
         })?;
 
@@ -241,6 +242,7 @@ pub fn find_app_class<'local>(
             env.exception_clear();
             let msg = format!("loadClass({class_name}) failed: {e}");
             log::error!("{msg}");
+            report_jni_error(&msg);
             msg
         })?;
 
@@ -1300,6 +1302,25 @@ pub fn poll_events(timeout_ms: i32) -> bool {
 
 // ── public init / run helpers ─────────────────────────────────────────────────
 
+/// The app's JNI error reporter, see [`set_error_reporter`].
+static ERROR_REPORTER: OnceLock<fn(&str)> = OnceLock::new();
+
+/// Sets the function that receives the text of every JNI exception this crate
+/// clears and logs (the class lookup, the IME and the accessibility setup), so
+/// the app can report it. Set once: a later call is ignored. Until it is set,
+/// nothing is reported.
+pub fn set_error_reporter(report: fn(&str)) {
+    let _ = ERROR_REPORTER.set(report);
+}
+
+/// Hands `message` to the error reporter, if the app set one. Called where a
+/// JNI exception is cleared and logged.
+pub(crate) fn report_jni_error(message: &str) {
+    if let Some(report) = ERROR_REPORTER.get() {
+        report(message);
+    }
+}
+
 /// Install a panic hook that routes panic messages to logcat.
 ///
 /// Call this early in `android_main` so that any subsequent panic is
@@ -1770,6 +1791,7 @@ pub fn show_keyboard_android(keyboard_type: crate::KeyboardType) {
         Ok(())
     }) {
         log::warn!("IME requires GpuiInputActivity: {error}");
+        report_jni_error(&format!("IME requires GpuiInputActivity: {error}"));
         let _ = with_env(|env| {
             env.exception_clear();
             Ok(())

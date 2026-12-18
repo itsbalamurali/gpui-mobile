@@ -175,7 +175,10 @@ pub(crate) fn install(callbacks: A11yCallbacks) -> Option<InjectingAdapter> {
         Ok(host) if !host.is_null() => host,
         other => {
             let _ = env.exception_clear();
-            log::warn!("a11y: gpuiA11yHost returned no view ({other:?}), accessibility stays off");
+            let text =
+                format!("a11y: gpuiA11yHost returned no view ({other:?}), accessibility stays off");
+            log::warn!("{text}");
+            super::jni::report_jni_error(&text);
             return None;
         }
     };
@@ -210,9 +213,11 @@ pub(crate) fn install(callbacks: A11yCallbacks) -> Option<InjectingAdapter> {
             *lock(&CURRENT) = None;
             // The `unwrap` that panicked left the Java exception pending.
             let detail = describe_pending_exception(&mut env);
-            log::error!(
+            let text = format!(
                 "a11y: AccessKit adapter failed to start, accessibility stays off: {detail}"
             );
+            log::error!("{text}");
+            super::jni::report_jni_error(&text);
             None
         }
     }
