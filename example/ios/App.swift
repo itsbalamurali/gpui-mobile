@@ -92,8 +92,14 @@ final class MarkdownContainerController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        displayLink = CADisplayLink(target: self, selector: #selector(renderFrame))
-        displayLink?.add(to: .main, forMode: .common)
+        let link = CADisplayLink(target: self, selector: #selector(renderFrame))
+        // Let ProMotion iPhones run above 60 Hz. This needs
+        // CADisableMinimumFrameDurationOnPhone in Info.plist; the system clamps
+        // the range to what the display supports.
+        let maxFPS = Float(view.window?.windowScene?.screen.maximumFramesPerSecond ?? 120)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: maxFPS, preferred: maxFPS)
+        link.add(to: .main, forMode: .common)
+        displayLink = link
     }
 
     override func viewWillDisappear(_ animated: Bool) {
