@@ -15,12 +15,15 @@ name = "gpui-example"
 path = "src/main.rs"
 
 [dependencies]
-# Pin the mobile facade support without requiring a published crate.
-gpui-kit = { version = "0.9.1", default-features = false, features = [ "component" ] }
+# Kit is not published for official GPUI yet (gpui-kit 0.13.0 on crates.io still
+# uses gpui-pre), so take the `longbridge/gpui-kit` main branch, which pins
+# official `gpui =0.3.0`. Its `gpui-pre` feature name selects official GPUI.
+gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "5e6fdb4bd721185b574735f66b1cba4386707f07", default-features = false, features = ["gpui-pre", "component"] }
 gpui-mobile = { path = ".." }
-gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
-reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.12" }
-reqwest = { package = "gpui-pre-reqwest", version = "0.12.15", default-features = false, features = ["rustls-tls"] }
+gpui = { version = "=0.3.0", default-features = false }
+# Kit's reqwest transport for GPUI's `HttpClient` trait (same repo and rev as above).
+reqwest_client = { package = "gpui-kit-native-http", git = "https://github.com/longbridge/gpui-kit", rev = "5e6fdb4bd721185b574735f66b1cba4386707f07" }
+reqwest = { version = "0.12.15", default-features = false, features = ["rustls-tls"] }
 log = "0.4"
 
 [target.'cfg(target_os = "ios")'.dependencies]

@@ -6,7 +6,7 @@ Mobile platform layer for [GPUI](https://github.com/zed-industries/zed) — run 
 
 ## Overview
 
-Implements the `gpui::Platform` trait for mobile targets, following the same architecture as Zed's desktop platform crates.
+Implements the `gpui::Platform` trait for mobile targets, following the same architecture as Zed's desktop platform crates. It builds on the official [`gpui`](https://crates.io/crates/gpui) 0.3.0 and `gpui_renderer_wgpu` 0.3.0 crates from crates.io.
 
 | Platform | Renderer | Text |
 |----------|----------|------|
@@ -80,7 +80,7 @@ android {
 
 ### Prerequisites
 
-- **Rust** 1.75+
+- **Rust** 1.100+ (the official `gpui-macros` 0.3.0 uses `str::trim_prefix`, stable since 1.100.0)
 - **iOS**: macOS + Xcode 15+, [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 - **Android**: Android SDK + NDK r25+, [cargo-ndk](https://github.com/nickelc/cargo-ndk) (`cargo install cargo-ndk`)
 
