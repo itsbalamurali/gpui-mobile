@@ -7,8 +7,9 @@ use anyhow::anyhow;
 use core_foundation::{
     attributed_string::CFMutableAttributedString,
     base::{CFRange, TCFType},
+    boolean::CFBoolean,
     number::CFNumber,
-    string::CFString,
+    string::{CFString, CFStringRef},
 };
 use core_graphics::{
     base::{kCGImageAlphaPremultipliedLast, CGFloat, CGGlyph},
@@ -51,6 +52,79 @@ use std::{borrow::Cow, char, convert::TryFrom, sync::Arc};
 
 #[allow(non_upper_case_globals)]
 const kCGImageAlphaOnly: u32 = 7;
+
+/// A number from a font's trait dictionary.
+///
+/// In the iOS Simulator (seen with the iOS 18.4 and 26.3 runtimes; a macOS process
+/// on the same host gets CFNumbers) Core Text gives a CFBoolean `false`, not a
+/// CFNumber 0, for a width, weight or slant trait that is 0: Helvetica's regular
+/// face has all three so, Arial and Menlo too. Read as CFNumbers only, those fonts
+/// failed the trait check in `load_family` and were dropped, and font-kit's
+/// `Font::properties()` would unwrap a `None` on such a font. A boolean counts as
+/// 0 or 1; any other type is `None`.
+fn trait_value(traits: &core_text::font_descriptor::CTFontTraits, key: CFStringRef) -> Option<f64> {
+    let value = traits.find(key)?;
+    if let Some(number) = value.downcast::<CFNumber>() {
+        number.to_f64()
+    } else {
+        value
+            .downcast::<CFBoolean>()
+            .map(|boolean| if bool::from(boolean) { 1.0 } else { 0.0 })
+    }
+}
+
+/// font-kit's `Font::properties()` (zed-font-kit `loaders/core_text.rs`: Core Text's
+/// normalized weight and width mapped to CSS values), reading the traits with
+/// [`trait_value`] so a boolean 0 does not panic.
+fn font_properties(font: &FontKitFont) -> font_kit::properties::Properties {
+    use core_text::font_descriptor::SymbolicTraitAccessors;
+    use font_kit::properties::{Properties, Stretch, Style, Weight};
+
+    let traits = font.native_font().all_traits();
+    let value = |key: CFStringRef| trait_value(&traits, key).unwrap_or(0.0) as f32;
+
+    let style = if font.native_font().symbolic_traits().is_italic() {
+        Style::Italic
+    } else if value(unsafe { kCTFontSlantTrait }) > 0.0 {
+        Style::Oblique
+    } else {
+        Style::Normal
+    };
+
+    // Core Text weight -> index into this table (interpolated) -> CSS 100..=900.
+    const WEIGHTS: [f32; 9] = [-0.7, -0.5, -0.23, 0.0, 0.2, 0.3, 0.4, 0.6, 0.8];
+    let weight = value(unsafe { kCTFontWeightTrait });
+    let index = match WEIGHTS.iter().position(|mapped| *mapped >= weight) {
+        None => WEIGHTS.len() as f32,
+        Some(0) => 0.0,
+        Some(upper) => {
+            let (lower_value, upper_value) = (WEIGHTS[upper - 1], WEIGHTS[upper]);
+            (upper - 1) as f32 + (weight - lower_value) / (upper_value - lower_value)
+        }
+    };
+
+    // Core Text width -1..=1 -> position 0..=8 in the CSS stretch table.
+    const STRETCHES: [f32; 9] = [
+        Stretch::ULTRA_CONDENSED.0,
+        Stretch::EXTRA_CONDENSED.0,
+        Stretch::CONDENSED.0,
+        Stretch::SEMI_CONDENSED.0,
+        Stretch::NORMAL.0,
+        Stretch::SEMI_EXPANDED.0,
+        Stretch::EXPANDED.0,
+        Stretch::EXTRA_EXPANDED.0,
+        Stretch::ULTRA_EXPANDED.0,
+    ];
+    let position = ((value(unsafe { kCTFontWidthTrait }) + 1.0) * 4.0).clamp(0.0, 8.0);
+    let (below, above) = (position.floor() as usize, position.ceil() as usize);
+    let stretch = STRETCHES[below] + (STRETCHES[above] - STRETCHES[below]) * position.fract();
+
+    Properties {
+        style,
+        weight: Weight(index * 100.0 + 100.0),
+        stretch: Stretch(stretch),
+    }
+}
 
 /// iOS text system using CoreText for text shaping and rendering.
 ///
@@ -139,7 +213,7 @@ impl PlatformTextSystem for IosTextSystem {
 
             let candidate_properties: SmallVec<[font_kit::properties::Properties; 4]> = candidates
                 .iter()
-                .map(|font_id| lock.fonts[font_id.0].properties())
+                .map(|font_id| font_properties(&lock.fonts[font_id.0]))
                 .collect();
 
             let ix = font_kit::matching::find_best_match(
@@ -267,26 +341,21 @@ impl IosTextSystemState {
                 }
             }
 
-            // Validate font traits to avoid panics from malformed fonts
+            // Validate font traits to avoid panics from malformed fonts. A trait is a
+            // CFNumber, or in the iOS Simulator a CFBoolean `false` for 0 (see
+            // `trait_value`).
             let traits = font.native_font().all_traits();
             if unsafe {
-                !(traits
-                    .get(kCTFontSymbolicTrait)
-                    .downcast::<CFNumber>()
-                    .is_some()
-                    && traits
-                        .get(kCTFontWidthTrait)
-                        .downcast::<CFNumber>()
-                        .is_some()
-                    && traits
-                        .get(kCTFontWeightTrait)
-                        .downcast::<CFNumber>()
-                        .is_some()
-                    && traits
-                        .get(kCTFontSlantTrait)
-                        .downcast::<CFNumber>()
-                        .is_some())
-            } {
+                [
+                    kCTFontSymbolicTrait,
+                    kCTFontWidthTrait,
+                    kCTFontWeightTrait,
+                    kCTFontSlantTrait,
+                ]
+            }
+            .into_iter()
+            .any(|key| trait_value(&traits, key).is_none())
+            {
                 log::error!(
                     "Failed to read traits for font {:?}",
                     font.postscript_name().unwrap()
