@@ -87,8 +87,18 @@ public class GpuiInputActivity extends NativeActivity {
             input.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
             input.requestFocus();
             InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            imm.restartInput(input);
-            imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+            // A proxy added and focused in this same pass has not been laid out, and the IME
+            // does not treat it as the served view yet, so restarting input and showing the
+            // keyboard right away are ignored: the first text field never got a keyboard on
+            // some phones. Do both on the proxy's next turn of the UI loop, unless a hide (which
+            // clears focus) came in first. The user tapped a text field, so ask explicitly:
+            // some keyboards ignore SHOW_IMPLICIT.
+            final InputProxy proxy = input;
+            proxy.post(() -> {
+                if (!proxy.hasFocus()) return;
+                imm.restartInput(proxy);
+                imm.showSoftInput(proxy, 0);
+            });
         });
     }
 
