@@ -138,6 +138,16 @@ impl PlatformDispatcher for IosDispatcher {
         }
     }
 
+    fn dispatch_on_main_thread_when_idle(
+        &self,
+        runnable: RunnableVariant,
+        _timeout: Option<Duration>,
+    ) {
+        // iOS has no idle-time hook, so this is plain main-queue work. It is
+        // never held: work meant for idle time should not run during launch.
+        enqueue_on_main_queue(runnable);
+    }
+
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
         let context = runnable.into_raw().as_ptr() as *mut c_void;
         unsafe {
