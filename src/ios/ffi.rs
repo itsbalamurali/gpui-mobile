@@ -16,7 +16,7 @@
 use gpui::{App, AppContext, Application, RequestFrameOptions, TaskExt as _, WindowOptions};
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Global storage for the GPUI application state.
 /// This is set during initialization and used by FFI callbacks.
@@ -513,6 +513,14 @@ unsafe impl Sync for AppCallbackCell {}
 
 static APP_CALLBACK: OnceLock<AppCallbackCell> = OnceLock::new();
 
+/// Applied to the `Application` before `run_embedded`, so a host can register
+/// things that must exist before the first frame — an asset source, most
+/// importantly.
+type Configure = Box<dyn FnOnce(Application) -> Application + Send>;
+
+/// Set by [`set_app_callback_with_assets`], consumed by [`run_app`].
+static CONFIGURE: Mutex<Option<Configure>> = Mutex::new(None);
+
 thread_local! {
     // UIKit owns the run loop. Keep GPUI alive after the launch callback returns
     // so native window pointers and their callbacks remain valid.
@@ -533,6 +541,26 @@ pub fn set_app_callback(cb: Box<dyn FnOnce(&mut App)>) {
     unsafe {
         *cell.0.get() = Some(cb);
     }
+}
+
+/// Like [`set_app_callback`], but also registers an [`gpui::AssetSource`] on
+/// the `Application` that [`run_app`] builds.
+///
+/// `Application::with_assets` consumes the builder before `run_embedded`, so a
+/// host that only gets `&mut App` in its callback has no way to install one —
+/// anything resolved through the asset source (icons, SVGs) would silently come
+/// back empty. This is the iOS counterpart of `android::host::start_with_assets`.
+///
+/// # Safety
+/// Must be called from the main thread only.
+pub fn set_app_callback_with_assets<A>(assets: A, cb: Box<dyn FnOnce(&mut App)>)
+where
+    A: gpui::AssetSource,
+{
+    *CONFIGURE.lock().expect("poisoned") = Some(Box::new(move |application: Application| {
+        application.with_assets(assets)
+    }));
+    set_app_callback(cb);
 }
 
 #[allow(clippy::type_complexity)]
@@ -571,7 +599,14 @@ pub fn run_app() {
     }
 
     let platform = Rc::new(super::IosPlatform::new());
-    let application = Application::with_platform(platform).run_embedded(|cx: &mut App| {
+    let mut application = Application::with_platform(platform);
+    // Take it before calling it, so the lock is not held while the host's
+    // configuration runs.
+    let configure = CONFIGURE.lock().expect("poisoned").take();
+    if let Some(configure) = configure {
+        application = configure(application);
+    }
+    let application = application.run_embedded(|cx: &mut App| {
         if let Some(cb) = take_app_callback() {
             log::info!("GPUI iOS: Invoking user-provided app callback");
             cb(cx);
