@@ -586,6 +586,9 @@ pub extern "C" fn gpui_ios_run_demo() {
 /// GPUI run loop.  The actual UI is determined by a callback previously
 /// registered via [`set_app_callback`].  If no callback was registered a
 /// default empty window is opened so the app doesn't crash.
+///
+/// A window that the callback opens with `cx.open_window` exists when this
+/// returns, so [`gpui_ios_get_window`] can be called right after it.
 pub fn run_app() {
     log::info!("GPUI iOS: Starting application");
 
@@ -635,7 +638,10 @@ pub fn run_app() {
         let callback = unsafe { (*state.finish_launching.get()).take() };
         if let Some(callback) = callback {
             log::info!("GPUI iOS: Invoking Application::run callback");
-            callback();
+            // `cx.open_window` only queues the window as a main-thread task, so
+            // run that work before returning: hosts call `gpui_ios_get_window()`
+            // next.
+            super::dispatcher::run_with_main_thread_work(callback);
         }
     }
 }
