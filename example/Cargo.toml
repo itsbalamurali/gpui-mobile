@@ -23,7 +23,7 @@ gpui-mobile = { path = ".." }
 gpui = { version = "=0.3.0", default-features = false }
 # Kit's reqwest transport for GPUI's `HttpClient` trait (same repo and rev as above).
 reqwest_client = { package = "gpui-kit-native-http", git = "https://github.com/longbridge/gpui-kit", rev = "5e6fdb4bd721185b574735f66b1cba4386707f07" }
-reqwest = { version = "0.12.15", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-tls"] }
 log = "0.4"
 
 [target.'cfg(target_os = "ios")'.dependencies]
