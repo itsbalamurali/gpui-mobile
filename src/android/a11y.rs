@@ -28,7 +28,7 @@
 //! [`PlatformWindow::a11y_tree_update`]: gpui::PlatformWindow::a11y_tree_update
 
 use accesskit_android::{jni as jni21, InjectingAdapter};
-use gpui::accesskit::{ActionHandler, ActionRequest, ActivationHandler, Rect, TreeUpdate};
+use gpui::accesskit::{ActionHandler, ActionRequest, ActivationHandler, Affine, Rect, TreeUpdate};
 use gpui::A11yCallbacks;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -64,30 +64,84 @@ pub(crate) fn set_root_size(width: f64, height: f64) {
     *lock(&ROOT_SIZE) = Some((width, height));
 }
 
-/// Gives the tree's root node the window's bounds when it has none.
+/// Where the accessibility host view sits in the window, in physical pixels.
+/// See [`set_host_offset`].
+static HOST_OFFSET: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+
+/// Records where the host view (`GpuiInputActivity#gpuiA11yHost`) sits in the
+/// window. Called from the activity on every layout pass that moves it.
 ///
-/// GPUI's root node (`Role::Window`) carries no bounds, and `accesskit_android`
-/// reports the host view with the root's bounds, so the host came out as
-/// `[0,0][0,0]`. `uiautomator dump` does not mind, but Appium's UiAutomator2
-/// server drops an element with an empty rectangle together with all of its
-/// children, so its page source ended at `android:id/content` and no GPUI
-/// node could be found. Node bounds are in physical pixels from the window's
-/// origin (see `gpui`'s `element.rs`), so the root is `0,0` to the window size.
-pub(crate) fn with_root_bounds(mut update: TreeUpdate) -> TreeUpdate {
-    let Some((width, height)) = *lock(&ROOT_SIZE) else {
-        return update;
+/// NativeActivity draws into the whole window surface, so GPUI's bounds are
+/// relative to the window's origin. `accesskit_android` adds the host view's
+/// position on screen to them, and the host view is laid out below the status
+/// bar (and beside a display cutout) when the window is not edge to edge, so
+/// every node came out that much too low: UiAutomator and Appium tapped the
+/// wrong element, and TalkBack's explore by touch read the wrong one.
+pub(crate) fn set_host_offset(x: f64, y: f64) {
+    let changed = {
+        let mut offset = lock(&HOST_OFFSET);
+        let changed = *offset != (x, y);
+        *offset = (x, y);
+        changed
     };
+    // The tree reaches the adapter only with a frame. On a still screen none
+    // may come for a while, so ask for one (the forced render typing uses) when
+    // a client is reading the tree.
+    if changed
+        && lock(&CURRENT)
+            .as_ref()
+            .is_some_and(|shared| shared.building.load(Ordering::SeqCst))
+    {
+        crate::mark_text_input_dirty();
+    }
+}
+
+/// Fixes up the tree's root node before it reaches the adapter:
+///
+/// - gives it the window's bounds when it has none. GPUI's root node
+///   (`Role::Window`) carries no bounds, and `accesskit_android` reports the
+///   host view with the root's bounds, so the host came out as `[0,0][0,0]`.
+///   `uiautomator dump` does not mind, but Appium's UiAutomator2 server drops
+///   an element with an empty rectangle together with all of its children, so
+///   its page source ended at `android:id/content` and no GPUI node could be
+///   found. Node bounds are in physical pixels from the window's origin (see
+///   `gpui`'s `element.rs`), so the root is `0,0` to the window size.
+/// - moves the tree from window coordinates to the host view's, by the host
+///   view's offset in the window (see [`set_host_offset`]). The transform also
+///   applies to hit testing, so explore by touch finds the node under the
+///   finger.
+pub(crate) fn with_root_bounds(update: TreeUpdate) -> TreeUpdate {
+    let size = *lock(&ROOT_SIZE);
+    let offset = *lock(&HOST_OFFSET);
+    fix_root(update, size, offset)
+}
+
+/// [`with_root_bounds`] without the statics: `size` is the window in physical
+/// pixels, `offset` the host view's position in the window.
+fn fix_root(mut update: TreeUpdate, size: Option<(f64, f64)>, (dx, dy): (f64, f64)) -> TreeUpdate {
     let Some(root) = update.tree.as_ref().map(|tree| tree.root) else {
         return update;
     };
     for (id, node) in &mut update.nodes {
-        if *id == root && node.bounds().is_none() {
+        if *id != root {
+            continue;
+        }
+        if let (Some((width, height)), None) = (size, node.bounds()) {
             node.set_bounds(Rect {
                 x0: 0.0,
                 y0: 0.0,
                 x1: width,
                 y1: height,
             });
+        }
+        if dx != 0.0 || dy != 0.0 {
+            // Applied after the root's own transform, if GPUI ever sets one.
+            let shift = Affine::translate((-dx, -dy));
+            let transform = match node.transform() {
+                Some(own) => shift * *own,
+                None => shift,
+            };
+            node.set_transform(transform);
         }
     }
     update
@@ -263,4 +317,92 @@ fn describe_pending_exception(env: &mut jni21::JNIEnv) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::accesskit::{Node, NodeId, Point, Role, Tree, TreeId};
+
+    /// A window root with one button, the way GPUI sends it: the root has no bounds.
+    fn update(root_transform: Option<Affine>) -> TreeUpdate {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(2)]);
+        if let Some(t) = root_transform {
+            root.set_transform(t);
+        }
+        let mut button = Node::new(Role::Button);
+        button.set_bounds(Rect {
+            x0: 10.0,
+            y0: 200.0,
+            x1: 110.0,
+            y1: 300.0,
+        });
+        TreeUpdate {
+            nodes: vec![(NodeId(1), root), (NodeId(2), button)],
+            tree: Some(Tree::new(NodeId(1))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+        }
+    }
+
+    fn root(update: &TreeUpdate) -> &Node {
+        &update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == NodeId(1))
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn root_gets_the_window_bounds_and_the_host_offset() {
+        let fixed = fix_root(update(None), Some((1080.0, 2400.0)), (0.0, 128.0));
+        assert_eq!(
+            root(&fixed).bounds(),
+            Some(Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1080.0,
+                y1: 2400.0
+            })
+        );
+        // A button drawn 200 px below the window top is 72 px below the host view.
+        let t = *root(&fixed).transform().unwrap();
+        assert_eq!(t * Point::new(10.0, 200.0), Point::new(10.0, 72.0));
+    }
+
+    #[test]
+    fn no_offset_sets_no_transform() {
+        let fixed = fix_root(update(None), Some((1080.0, 2400.0)), (0.0, 0.0));
+        assert!(root(&fixed).transform().is_none());
+    }
+
+    #[test]
+    fn the_offset_applies_after_the_roots_own_transform() {
+        let fixed = fix_root(update(Some(Affine::scale(2.0))), None, (0.0, 128.0));
+        let t = *root(&fixed).transform().unwrap();
+        assert_eq!(t * Point::new(10.0, 100.0), Point::new(20.0, 72.0));
+    }
+
+    #[test]
+    fn bounds_the_root_already_has_are_kept() {
+        let mut u = update(None);
+        u.nodes[0].1.set_bounds(Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 10.0,
+            y1: 10.0,
+        });
+        let fixed = fix_root(u, Some((1080.0, 2400.0)), (0.0, 0.0));
+        assert_eq!(
+            root(&fixed).bounds(),
+            Some(Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 10.0,
+                y1: 10.0
+            })
+        );
+    }
 }
