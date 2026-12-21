@@ -81,6 +81,8 @@ pub(crate) mod frame_demand;
 pub(crate) mod frame_pacer;
 pub mod momentum;
 pub mod packages;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) mod pinch;
 pub mod platform_view;
 pub mod target_platform;
 

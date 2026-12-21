@@ -1671,6 +1671,8 @@ impl PlatformWindow for AndroidPlatformWindow {
             };
             let mut active_touches = HashMap::new();
             let mut fling_guard = crate::fling_guard::FlingGuard::new();
+            // Pinch is derived from the same pointers; the raw touches still go out as touches.
+            let mut pinch = crate::pinch::PinchTracker::new();
             self.window.on_touch(move |touch| {
                 let phase = match touch.action {
                     0 => gpui::TouchPhase::Started,
@@ -1701,11 +1703,50 @@ impl PlatformWindow for AndroidPlatformWindow {
                     predicted_position: None,
                     force: None,
                 };
+                let pointer_phase = match phase {
+                    gpui::TouchPhase::Started => crate::pinch::PointerPhase::Down,
+                    gpui::TouchPhase::Moved => crate::pinch::PointerPhase::Move,
+                    gpui::TouchPhase::Ended => crate::pinch::PointerPhase::Up,
+                    gpui::TouchPhase::Cancelled => crate::pinch::PointerPhase::Cancel,
+                };
+                let pinch_step = pinch
+                    .update(
+                        touch.id as i32,
+                        pointer_phase,
+                        touch.x / scale,
+                        touch.y / scale,
+                    )
+                    .map(|step| {
+                        use crate::pinch::PinchPhase;
+                        gpui::PlatformInput::Pinch(gpui::PinchEvent {
+                            position: gpui::point(gpui::px(step.x), gpui::px(step.y)),
+                            delta: step.delta,
+                            modifiers: Default::default(),
+                            phase: match step.phase {
+                                PinchPhase::Started => gpui::TouchPhase::Started,
+                                PinchPhase::Moved => gpui::TouchPhase::Moved,
+                                PinchPhase::Ended => gpui::TouchPhase::Ended,
+                                PinchPhase::Cancelled => gpui::TouchPhase::Cancelled,
+                            },
+                        })
+                    });
+                let ending = matches!(phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled);
                 let mut cb = cb.lock();
+                // A pinch that ends goes out before the touch that ends it, so a view that
+                // ignores the first finger's drag while pinching ends the pinch first.
+                let mut pinch_step = pinch_step;
+                if ending {
+                    if let Some(input) = pinch_step.take() {
+                        cb(input);
+                    }
+                }
                 fling_guard.relay(event, &mut next_touch_id, |event| {
                     cb(gpui::PlatformInput::Touch(event));
                 });
-                if matches!(phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled) {
+                if let Some(input) = pinch_step {
+                    cb(input);
+                }
+                if ending {
                     active_touches.remove(&touch.id);
                 }
             });
