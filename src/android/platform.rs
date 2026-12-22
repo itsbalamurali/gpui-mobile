@@ -50,7 +50,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
 };
 
@@ -184,7 +184,7 @@ struct AndroidPlatformState {
 // `GpuContext = Rc<RefCell<Option<WgpuContext>>>`) happens exclusively on the
 // Android main thread.  The `Rc` never escapes to another thread; we just need
 // `Send` so that `Arc<AndroidPlatform>` satisfies the `Sync` bound required by
-// `static OnceLock<Arc<AndroidPlatform>>`.
+// the `static` that holds the current platform in `jni`.
 unsafe impl Send for AndroidPlatformState {}
 
 // ── AndroidPlatform ───────────────────────────────────────────────────────────
@@ -315,110 +315,122 @@ impl AndroidPlatform {
         // Android ships Roboto and DroidSans in /system/fonts/.  We load them
         // explicitly because cosmic-text's fontdb may not scan Android paths.
         {
-            let font_paths: &[&str] = &[
-                // Core UI fonts
-                "/system/fonts/Roboto-Regular.ttf",
-                "/system/fonts/Roboto-Bold.ttf",
-                "/system/fonts/Roboto-Italic.ttf",
-                "/system/fonts/Roboto-BoldItalic.ttf",
-                "/system/fonts/Roboto-Medium.ttf",
-                "/system/fonts/Roboto-Light.ttf",
-                "/system/fonts/Roboto-Thin.ttf",
-                "/system/fonts/RobotoFlex-Regular.ttf",
-                // Monospace
-                "/system/fonts/DroidSans.ttf",
-                "/system/fonts/DroidSans-Bold.ttf",
-                "/system/fonts/DroidSansMono.ttf",
-                "/system/fonts/RobotoMono-Regular.ttf",
-                // Noto Sans (wide Unicode coverage)
-                "/system/fonts/NotoSans-Regular.ttf",
-                "/system/fonts/NotoSans-Bold.ttf",
-                "/system/fonts/NotoSans-Italic.ttf",
-                "/system/fonts/NotoSans-BoldItalic.ttf",
-                "/system/fonts/NotoSansCJK-Regular.ttc",
-                "/system/fonts/NotoSansDevanagari-Regular.otf",
-                "/system/fonts/NotoSansArabic-Regular.ttf",
-                "/system/fonts/NotoSansHebrew-Regular.ttf",
-                "/system/fonts/NotoSansThai-Regular.ttf",
-                // Emoji fonts — loaded so glyphs like 🦀 ✅ ❤️ render.
-                // NOTE: On Android 13+ (API 33+) the system NotoColorEmoji.ttf
-                // uses COLR v1 color outlines which swash cannot render.  We
-                // detect this below and load a bundled CBDT-based fallback
-                // instead.  The flag font is still useful regardless.
-                "/system/fonts/NotoColorEmojiFlags.ttf",
-                // Serif (fallback)
-                "/system/fonts/NotoSerif-Regular.ttf",
-                "/system/fonts/NotoSerif-Bold.ttf",
-            ];
-            let mut font_data: Vec<std::borrow::Cow<'static, [u8]>> = Vec::new();
-            for path in font_paths {
-                // Mapped, not read: the text system takes the borrowed bytes
-                // as they are, so the font is not copied onto the heap.
-                match map_system_font(path) {
-                    Ok(bytes) => {
-                        log::info!("mapped system font: {path} ({} bytes)", bytes.len());
-                        font_data.push(std::borrow::Cow::Borrowed(bytes));
-                    }
-                    Err(e) => {
-                        log::debug!("skipping system font {path}: {e}");
-                    }
-                }
-            }
-
-            // ── Emoji font: prefer CBDT (bitmap) over COLR v1 ───────────
-            //
-            // swash can render CBDT/CBLC bitmap emoji and COLR v0 colour
-            // outlines, but NOT COLR v1 (used by Android 13+ / API 33+).
-            // If the system font lacks CBDT tables we load a bundled
-            // CBDT-based NotoColorEmoji from the APK assets instead.
-            let system_emoji_path = "/system/fonts/NotoColorEmoji.ttf";
-            let mut emoji_loaded = false;
-
-            // Mapped like the other fonts. The probe reads only the table
-            // directory at the start of the file; a font that is not usable is
-            // unmapped again.
-            if let Ok(system_emoji_map) = map_font_file(Path::new(system_emoji_path)) {
-                if font_has_cbdt_tables(&system_emoji_map) {
-                    log::info!(
-                        "system emoji font has CBDT tables — using it ({} bytes)",
-                        system_emoji_map.len()
-                    );
-                    font_data.push(std::borrow::Cow::Borrowed(leak_mapping(system_emoji_map)));
-                    emoji_loaded = true;
-                } else {
-                    log::info!(
-                        "system emoji font is COLR v1 (no CBDT) — will try bundled fallback"
-                    );
-                }
-            }
-
-            if !emoji_loaded {
-                // Try loading the bundled CBDT NotoColorEmoji from APK assets.
-                if let Some(app) = crate::android::jni::android_app() {
-                    match load_asset_bytes(&app, "fonts/NotoColorEmoji.ttf") {
+            // Loaded once per process: a recreated Activity builds a new platform
+            // (see `jni::init_platform`), and the fonts stay mapped for the life of
+            // the process anyway.
+            static FONTS: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
+            let fonts = FONTS.get_or_init(|| {
+                let font_paths: &[&str] = &[
+                    // Core UI fonts
+                    "/system/fonts/Roboto-Regular.ttf",
+                    "/system/fonts/Roboto-Bold.ttf",
+                    "/system/fonts/Roboto-Italic.ttf",
+                    "/system/fonts/Roboto-BoldItalic.ttf",
+                    "/system/fonts/Roboto-Medium.ttf",
+                    "/system/fonts/Roboto-Light.ttf",
+                    "/system/fonts/Roboto-Thin.ttf",
+                    "/system/fonts/RobotoFlex-Regular.ttf",
+                    // Monospace
+                    "/system/fonts/DroidSans.ttf",
+                    "/system/fonts/DroidSans-Bold.ttf",
+                    "/system/fonts/DroidSansMono.ttf",
+                    "/system/fonts/RobotoMono-Regular.ttf",
+                    // Noto Sans (wide Unicode coverage)
+                    "/system/fonts/NotoSans-Regular.ttf",
+                    "/system/fonts/NotoSans-Bold.ttf",
+                    "/system/fonts/NotoSans-Italic.ttf",
+                    "/system/fonts/NotoSans-BoldItalic.ttf",
+                    "/system/fonts/NotoSansCJK-Regular.ttc",
+                    "/system/fonts/NotoSansDevanagari-Regular.otf",
+                    "/system/fonts/NotoSansArabic-Regular.ttf",
+                    "/system/fonts/NotoSansHebrew-Regular.ttf",
+                    "/system/fonts/NotoSansThai-Regular.ttf",
+                    // Emoji fonts — loaded so glyphs like 🦀 ✅ ❤️ render.
+                    // NOTE: On Android 13+ (API 33+) the system NotoColorEmoji.ttf
+                    // uses COLR v1 color outlines which swash cannot render.  We
+                    // detect this below and load a bundled CBDT-based fallback
+                    // instead.  The flag font is still useful regardless.
+                    "/system/fonts/NotoColorEmojiFlags.ttf",
+                    // Serif (fallback)
+                    "/system/fonts/NotoSerif-Regular.ttf",
+                    "/system/fonts/NotoSerif-Bold.ttf",
+                ];
+                let mut font_data: Vec<&'static [u8]> = Vec::new();
+                for path in font_paths {
+                    // Mapped, not read: the text system takes the borrowed bytes
+                    // as they are, so the font is not copied onto the heap.
+                    match map_system_font(path) {
                         Ok(bytes) => {
-                            log::info!(
-                                "loaded bundled CBDT emoji font from assets ({} bytes)",
-                                bytes.len()
-                            );
-                            font_data.push(std::borrow::Cow::Owned(bytes));
-                            emoji_loaded = true;
+                            log::info!("mapped system font: {path} ({} bytes)", bytes.len());
+                            font_data.push(bytes);
                         }
                         Err(e) => {
-                            log::warn!("failed to load bundled emoji font from assets: {e:#}");
+                            log::debug!("skipping system font {path}: {e}");
                         }
                     }
-                } else {
-                    log::debug!("no AndroidApp available — cannot load bundled emoji font");
                 }
-            }
 
-            if !emoji_loaded {
-                log::warn!("no compatible emoji font loaded — emoji glyphs may not render");
-            }
+                // ── Emoji font: prefer CBDT (bitmap) over COLR v1 ───────────
+                //
+                // swash can render CBDT/CBLC bitmap emoji and COLR v0 colour
+                // outlines, but NOT COLR v1 (used by Android 13+ / API 33+).
+                // If the system font lacks CBDT tables we load a bundled
+                // CBDT-based NotoColorEmoji from the APK assets instead.
+                let system_emoji_path = "/system/fonts/NotoColorEmoji.ttf";
+                let mut emoji_loaded = false;
 
-            if !font_data.is_empty() {
-                if let Err(e) = text_system.add_fonts(font_data) {
+                // Mapped like the other fonts. The probe reads only the table
+                // directory at the start of the file; a font that is not usable is
+                // unmapped again.
+                if let Ok(system_emoji_map) = map_font_file(Path::new(system_emoji_path)) {
+                    if font_has_cbdt_tables(&system_emoji_map) {
+                        log::info!(
+                            "system emoji font has CBDT tables — using it ({} bytes)",
+                            system_emoji_map.len()
+                        );
+                        font_data.push(leak_mapping(system_emoji_map));
+                        emoji_loaded = true;
+                    } else {
+                        log::info!(
+                            "system emoji font is COLR v1 (no CBDT) — will try bundled fallback"
+                        );
+                    }
+                }
+
+                if !emoji_loaded {
+                    // Try loading the bundled CBDT NotoColorEmoji from APK assets.
+                    if let Some(app) = crate::android::jni::android_app() {
+                        match load_asset_bytes(&app, "fonts/NotoColorEmoji.ttf") {
+                            Ok(bytes) => {
+                                log::info!(
+                                    "loaded bundled CBDT emoji font from assets ({} bytes)",
+                                    bytes.len()
+                                );
+                                // Kept for the life of the process, like the mapped fonts.
+                                font_data.push(Box::leak(bytes.into_boxed_slice()));
+                                emoji_loaded = true;
+                            }
+                            Err(e) => {
+                                log::warn!("failed to load bundled emoji font from assets: {e:#}");
+                            }
+                        }
+                    } else {
+                        log::debug!("no AndroidApp available — cannot load bundled emoji font");
+                    }
+                }
+
+                if !emoji_loaded {
+                    log::warn!("no compatible emoji font loaded — emoji glyphs may not render");
+                }
+                font_data
+            });
+
+            if !fonts.is_empty() {
+                let fonts = fonts
+                    .iter()
+                    .map(|bytes| std::borrow::Cow::Borrowed(*bytes))
+                    .collect();
+                if let Err(e) = text_system.add_fonts(fonts) {
                     log::warn!("failed to add system fonts: {e:#}");
                 }
             } else {
@@ -572,6 +584,37 @@ impl AndroidPlatform {
     /// Returns `true` if `quit()` has been called.
     pub fn should_quit(&self) -> bool {
         self.should_quit.load(Ordering::Relaxed)
+    }
+
+    /// Called on the loop thread once this platform's event loop has ended for good:
+    /// its Activity is gone, or the app quit.
+    ///
+    /// The platform itself is never dropped (see `jni::PLATFORM`), so it lets go of
+    /// what it no longer needs. Its windows, with their renderer and atlas, and its
+    /// GPU context are freed once the `App` that still holds them is dropped, and its
+    /// background threads exit. The callbacks go too: the launch callback holds the
+    /// `App` itself when the Activity ended before its window was ready.
+    pub(crate) fn retire(&self) {
+        // Taken out under the lock and dropped after it, so nothing they drop runs
+        // while the state is locked.
+        let (windows, gpu_context, callbacks, dispatcher) = {
+            let mut state = self.state.lock();
+            (
+                std::mem::take(&mut state.windows),
+                std::mem::replace(&mut state.gpu_context, Rc::new(RefCell::new(None))),
+                (
+                    state.finish_launching.take(),
+                    state.quit_callback.take(),
+                    state.reopen_callback.take(),
+                    state.open_urls_callback.take(),
+                    state.keyboard_layout_callback.take(),
+                    state.on_init_window_callback.take(),
+                ),
+                Arc::clone(&state.dispatcher),
+            )
+        };
+        drop((windows, gpu_context, callbacks));
+        dispatcher.retire();
     }
 
     /// Called by the app delegate when the app moves to the foreground.
