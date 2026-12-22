@@ -49,6 +49,7 @@
 #![allow(non_snake_case)]
 
 use std::{
+    cell::Cell,
     ffi::c_void,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -256,20 +257,28 @@ pub fn find_app_class<'local>(
 
 // ── global state ─────────────────────────────────────────────────────────────
 
-/// The `AndroidApp` of the Activity whose `android_main` is running.
+/// The `AndroidApp` of the latest Activity's `android_main`.
 ///
 /// `android-activity` calls `android_main` once per Activity, on a new thread and
 /// with a new `AndroidApp`, so [`init_platform`] sets this every time and
 /// [`run_event_loop`] clears it when its Activity is gone.
 static ANDROID_APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
 
-/// The platform of the running `android_main`, or of the host-driven render thread.
+/// The platform of the latest Activity's `android_main`, or of the host-driven
+/// render thread. [`platform`] returns it on every thread but an `android_main` one.
 ///
 /// Each `android_main` gets its own, see [`init_platform`]. A platform is never
 /// dropped: once its thread has ended, its main-thread queue can still hold GPUI
 /// tasks of that thread, and GPUI only lets a local task be dropped on the thread
 /// that spawned it. That also keeps every `&'static` reference to it valid.
 static PLATFORM: Mutex<Option<&'static Arc<AndroidPlatform>>> = Mutex::new(None);
+
+thread_local! {
+    /// The platform [`init_platform`] built on this thread. [`platform`] returns it
+    /// here, so an `android_main` keeps to its own platform even once a later
+    /// Activity's `android_main` has installed another.
+    static OWN_PLATFORM: Cell<Option<&'static Arc<AndroidPlatform>>> = const { Cell::new(None) };
+}
 
 /// Locks `mutex`, also after a thread panicked while holding it: the values in these
 /// slots are replaced whole, so a panic cannot leave one half-written.
@@ -417,10 +426,17 @@ pub(crate) fn set_host_platform(platform: Arc<AndroidPlatform>) {
 
 /// Returns a reference to the current `AndroidPlatform`.
 ///
-/// Returns `None` before `android_main` has set it up, and between an Activity's
-/// end and the next `android_main`.
+/// On an `android_main` thread, the platform [`init_platform`] built there; on any
+/// other thread, the latest Activity's. Returns `None` before `android_main` has set
+/// it up, and on other threads between an Activity's end and the next `android_main`.
 pub fn platform() -> Option<&'static Arc<AndroidPlatform>> {
-    *lock(&PLATFORM)
+    OWN_PLATFORM.with(Cell::get).or_else(|| *lock(&PLATFORM))
+}
+
+/// Whether `platform` is still the latest Activity's: it is not once a later
+/// Activity's `android_main` has called [`init_platform`].
+fn is_latest_platform(platform: &'static Arc<AndroidPlatform>) -> bool {
+    lock(&PLATFORM).is_some_and(|latest| Arc::ptr_eq(latest, platform))
 }
 
 /// Returns a [`SharedPlatform`] wrapping the global `Arc<AndroidPlatform>`.
@@ -708,6 +724,14 @@ pub fn run_event_loop(app: &AndroidApp) {
                 dispose_all_platform_views();
                 break;
             }
+            // Android started a new Activity before destroying this one, and its
+            // `android_main` has called `init_platform`. Quit as on a destroy and
+            // leave the loop to it: the two loops would share this module's state.
+            if !is_latest_platform(platform) {
+                log::warn!("run_event_loop: a later Activity's android_main took over");
+                platform.quit();
+                break;
+            }
             platform.tick();
         }
 
@@ -964,28 +988,27 @@ pub fn run_event_loop(app: &AndroidApp) {
     end_activity(app);
 }
 
-/// The loop of `app`'s Activity has ended for good: the Activity is gone, or the app
-/// quit. Stop handing out its `AndroidApp` and platform, so that a recreated
-/// Activity's `android_main` installs its own (see [`init_platform`]).
+/// The loop of `app`'s Activity has ended for good: the Activity is gone, the app
+/// quit, or a later Activity's `android_main` took over. Stop handing out its
+/// `AndroidApp` and platform, if they are still the latest, and let the platform go
+/// of what it holds.
 fn end_activity(app: &AndroidApp) {
     {
-        let mut current = lock(&ANDROID_APP);
-        if current.as_ref() == Some(app) {
-            *current = None;
+        let mut latest = lock(&ANDROID_APP);
+        if latest.as_ref() == Some(app) {
+            *latest = None;
         }
     }
-    let ended = {
-        let mut slot = lock(&PLATFORM);
-        let ours = slot.is_some_and(|platform| platform.foreground_executor().is_main_thread());
-        if ours {
-            slot.take()
-        } else {
-            None
-        }
+    let Some(own) = OWN_PLATFORM.with(Cell::get) else {
+        return;
     };
-    if let Some(platform) = ended {
-        platform.retire();
+    {
+        let mut latest = lock(&PLATFORM);
+        if latest.is_some_and(|platform| Arc::ptr_eq(platform, own)) {
+            *latest = None;
+        }
     }
+    own.retire();
 }
 
 fn call_obj<'local>(
@@ -1319,7 +1342,8 @@ fn handle_main_event(_app: &AndroidApp, event: MainEvent<'_>) {
 /// Returns `true` if the application should exit.
 pub fn poll_events(timeout_ms: i32) -> bool {
     if let Some(platform) = platform() {
-        if platform.should_quit() {
+        // As in `run_event_loop`, a later Activity's `android_main` takes over.
+        if platform.should_quit() || !is_latest_platform(platform) {
             return true;
         }
         platform.tick();
@@ -1419,14 +1443,14 @@ pub fn install_panic_hook() {
 /// a platform on its own thread, because GPUI's `App` has to be built on the thread
 /// that runs the platform's event loop. So the app starts again from its
 /// `Application::run` closure; nothing of the previous Activity's `App` carries over.
+///
+/// Android can also start the new Activity before it destroys the old one, for one
+/// with an intent that clears the task. The old `android_main`'s loop then leaves as
+/// soon as this call has installed the new platform.
 pub fn init_platform(app: &AndroidApp) -> &'static Arc<AndroidPlatform> {
-    if let Some(platform) = platform() {
-        if platform.foreground_executor().is_main_thread() {
-            log::warn!(
-                "init_platform: this thread has a platform already — duplicate init_platform?"
-            );
-            return platform;
-        }
+    if let Some(platform) = OWN_PLATFORM.with(Cell::get) {
+        log::warn!("init_platform: this thread has a platform already — duplicate init_platform?");
+        return platform;
     }
 
     *lock(&ANDROID_APP) = Some(app.clone());
@@ -1437,8 +1461,12 @@ pub fn init_platform(app: &AndroidApp) -> &'static Arc<AndroidPlatform> {
         Box::leak(Box::new(Arc::new(AndroidPlatform::new(false))));
     log::info!("init_platform: AndroidPlatform created");
 
-    if lock(&PLATFORM).replace(platform).is_some() {
-        log::info!("init_platform: replaced the platform of an earlier android_main");
+    OWN_PLATFORM.with(|own| own.set(Some(platform)));
+    if let Some(earlier) = lock(&PLATFORM).replace(platform) {
+        // An earlier `android_main` has not ended its loop: wake it, in case it is
+        // still running, so that it leaves now (see `run_event_loop`).
+        log::warn!("init_platform: replaced the platform of an earlier android_main");
+        earlier.foreground_executor().wake_looper();
     }
     platform
 }

@@ -286,10 +286,10 @@ impl AndroidDispatcher {
     /// Interrupts a main loop blocked on the looper so it drains the main
     /// queue and re-reads `next_delayed_due()`; work posted from another
     /// thread would otherwise wait for an unrelated wakeup.
-    fn wake_looper(&self) {
+    pub(crate) fn wake_looper(&self) {
         if !self.looper.is_null() {
             // SAFETY: `ALooper_wake` is documented as safe from any thread,
-            // and the looper outlives the dispatcher's thread.
+            // and the reference taken in `new` keeps the looper alive.
             unsafe { ALooper_wake(self.looper) };
         }
     }
