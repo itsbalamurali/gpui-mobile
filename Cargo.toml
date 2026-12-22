@@ -114,7 +114,7 @@ ndk-sys     = "0.6"
 # Pinned to 0.7.5: it needs accesskit ^0.24.1, which fits the accesskit 0.24
 # that gpui 0.3.0 depends on (0.9 needs accesskit 0.25, so the two would not
 # share one `TreeUpdate` type).
-accesskit_android = { version = "=0.7.5", features = ["embedded-dex"] }
+accesskit_android = { version = "=0.10.0", features = ["embedded-dex"] }
 
 # Activity glue layer
 android-activity = { version = "0.6.1", features = ["native-activity"] }
