@@ -52,6 +52,9 @@ unsafe extern "C" {
     fn ALooper_forThread() -> *mut libc_looper_opaque;
     /// Returns from a blocking poll on the looper; safe from any thread.
     fn ALooper_wake(looper: *mut libc_looper_opaque);
+    /// Keeps the looper from being deleted until the matching `ALooper_release`.
+    fn ALooper_acquire(looper: *mut libc_looper_opaque);
+    fn ALooper_release(looper: *mut libc_looper_opaque);
 }
 
 // Opaque C type placeholder.
@@ -68,7 +71,8 @@ type BoxedTask = Box<dyn FnOnce() + Send + 'static>;
 
 /// A minimal fixed-size thread-pool for background tasks.
 struct ThreadPool {
-    sender: std::sync::mpsc::Sender<BoxedTask>,
+    /// `None` once [`ThreadPool::close`] has run.
+    sender: Mutex<Option<std::sync::mpsc::Sender<BoxedTask>>>,
 }
 
 impl ThreadPool {
@@ -95,12 +99,21 @@ impl ThreadPool {
                 .expect("failed to spawn background thread");
         }
 
-        ThreadPool { sender }
+        ThreadPool {
+            sender: Mutex::new(Some(sender)),
+        }
     }
 
     fn dispatch(&self, task: BoxedTask) {
-        // If the pool is shutting down the send will fail silently.
-        let _ = self.sender.send(task);
+        // Once the pool is closed the task is dropped.
+        if let Some(sender) = self.sender.lock().as_ref() {
+            let _ = sender.send(task);
+        }
+    }
+
+    /// Lets the threads exit once they have run the tasks already queued.
+    fn close(&self) {
+        self.sender.lock().take();
     }
 }
 
@@ -135,8 +148,8 @@ pub struct AndroidDispatcher {
 
 // SAFETY: The `looper` pointer is only compared against `ALooper_forThread()`
 // and passed to `ALooper_wake`, which is documented as safe from any thread;
-// the looper outlives the dispatcher.  The rest of the fields are `Send`-safe
-// via `Mutex`.
+// the reference taken in `new` keeps the looper alive for as long as the
+// dispatcher.  The rest of the fields are `Send`-safe via `Mutex`.
 unsafe impl Send for AndroidDispatcher {}
 unsafe impl Sync for AndroidDispatcher {}
 
@@ -156,6 +169,13 @@ impl AndroidDispatcher {
             !looper.is_null(),
             "AndroidDispatcher::new() must be called on the Android main thread"
         );
+        // Other threads can still queue work, and so wake the looper, after the
+        // looper's thread has ended: an Activity's `android_main` returns when the
+        // Activity is destroyed. Holding a reference also keeps a later thread's
+        // looper from getting this address, which `is_main_thread` compares.
+        // Released in `Drop`.
+        // SAFETY: `looper` is the calling thread's looper, so it is alive here.
+        unsafe { ALooper_acquire(looper) };
 
         let pool_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -266,10 +286,10 @@ impl AndroidDispatcher {
     /// Interrupts a main loop blocked on the looper so it drains the main
     /// queue and re-reads `next_delayed_due()`; work posted from another
     /// thread would otherwise wait for an unrelated wakeup.
-    fn wake_looper(&self) {
+    pub(crate) fn wake_looper(&self) {
         if !self.looper.is_null() {
             // SAFETY: `ALooper_wake` is documented as safe from any thread,
-            // and the looper outlives the dispatcher's thread.
+            // and the reference taken in `new` keeps the looper alive.
             unsafe { ALooper_wake(self.looper) };
         }
     }
@@ -311,6 +331,25 @@ impl AndroidDispatcher {
     /// Stop accepting new tasks and signal the thread-pool to wind down.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    /// Called once the main thread's loop has ended for good.
+    ///
+    /// The background threads exit once they have run what is queued, and later
+    /// background work is dropped. Work for the main thread is still queued and never
+    /// runs: it belongs to a thread that has ended, and GPUI only lets a local task be
+    /// dropped on the thread that spawned it, so it is not dropped either.
+    pub fn retire(&self) {
+        self.pool.close();
+    }
+}
+
+impl Drop for AndroidDispatcher {
+    fn drop(&mut self) {
+        if !self.looper.is_null() {
+            // SAFETY: balances the `ALooper_acquire` in `new`.
+            unsafe { ALooper_release(self.looper) };
+        }
     }
 }
 
