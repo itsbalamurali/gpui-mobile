@@ -14,6 +14,7 @@ use super::events::*;
 use super::IosDisplay;
 use crate::fling_guard::FlingGuard;
 use crate::frame_demand::FrameDemand;
+use crate::touch_time::{self, SampleClock};
 
 use gpui::{
     point, px, size, AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile,
@@ -37,6 +38,7 @@ use std::{
     ptr::{self, NonNull},
     rc::Rc,
     sync::Arc,
+    time::Instant,
 };
 
 const GPUI_WINDOW_IVAR: &str = "gpui_window_ptr";
@@ -558,6 +560,21 @@ fn register_text_input_view_class() -> &'static AnyClass {
     class!(GPUITextInputView)
 }
 
+#[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {
+    /// Seconds on the clock `UITouch.timestamp` and `UIEvent.timestamp` use
+    /// (mach absolute time, as `ProcessInfo.systemUptime`).
+    fn CACurrentMediaTime() -> f64;
+}
+
+/// A reading of the touch clock beside one of [`Instant`], for one UIKit
+/// callback: all the samples of the callback are dated against the same pair.
+pub(crate) fn touch_clock_now() -> SampleClock {
+    let now = Instant::now();
+    // SAFETY: a plain C function with no arguments.
+    SampleClock::new(now, unsafe { CACurrentMediaTime() })
+}
+
 /// Handle touch events from the GPUIMetalView
 fn handle_touches(view: *mut AnyObject, touches: *mut AnyObject, event: *mut AnyObject) {
     unsafe {
@@ -570,6 +587,7 @@ fn handle_touches(view: *mut AnyObject, touches: *mut AnyObject, event: *mut Any
         }
 
         let window = &*(window_ptr as *const IosWindow);
+        let clock = touch_clock_now();
 
         // Get all touches from the set
         let all_touches: *mut AnyObject = msg_send![touches, allObjects];
@@ -577,7 +595,7 @@ fn handle_touches(view: *mut AnyObject, touches: *mut AnyObject, event: *mut Any
 
         for i in 0..count {
             let touch: *mut AnyObject = msg_send![all_touches, objectAtIndex: i];
-            window.handle_touch(touch, event);
+            window.handle_touch(touch, event, clock);
         }
     }
 }
@@ -958,8 +976,19 @@ impl IosWindow {
     /// Forward raw contacts to GPUI's gesture recognizer. It owns tap synthesis,
     /// long press, claimed control drags, pan scrolling, and scroll momentum;
     /// [`FlingGuard`] keeps a contact that stops a fling from inheriting its axis.
-    pub fn handle_touch(&self, touch: *mut AnyObject, _event: *mut AnyObject) {
-        let position = touch_location_in_view(touch, self.view);
+    ///
+    /// Each event carries UIKit's own sample time (`UITouch.timestamp`, dated
+    /// against `clock`), and a moved touch is sent as every sample UIKit
+    /// coalesced into this callback, oldest first, each at its own position and
+    /// time. After a slow frame UIKit delivers the moves late and merged; stamped
+    /// on dispatch they would look simultaneous (a runaway fling) or one sample
+    /// would trail a long gap (the fling is lost).
+    pub(crate) fn handle_touch(
+        &self,
+        touch: *mut AnyObject,
+        event: *mut AnyObject,
+        clock: SampleClock,
+    ) {
         let phase = match touch_phase(touch) {
             UITouchPhase::Began => gpui::TouchPhase::Started,
             UITouchPhase::Moved => gpui::TouchPhase::Moved,
@@ -985,23 +1014,55 @@ impl IosWindow {
             id
         };
 
-        self.mouse_position.set(position);
-        if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
-            let event = gpui::TouchEvent {
-                id,
-                phase,
-                position,
-                predicted_position: None,
-                force: None,
-            };
-            self.fling_guard.borrow_mut().relay(
-                event,
-                || self.next_touch_id(),
-                |event| {
-                    callback(PlatformInput::Touch(event));
-                },
-            );
+        // The time of the last sample sent for this touch.
+        let mut last_sent = None;
+        let mut send = |sample: *mut AnyObject| {
+            // SAFETY: `sample` is a live UITouch (the touch or one of its
+            // coalesced touches); `timestamp` is an NSTimeInterval.
+            let sample_s: f64 = unsafe { msg_send![sample, timestamp] };
+            let timestamp = clock.sampled_at(sample_s);
+            if !touch_time::is_later(&mut last_sent, timestamp) {
+                return;
+            }
+            let position = touch_location_in_view(sample, self.view);
+            self.mouse_position.set(position);
+            if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
+                let event = gpui::TouchEvent {
+                    id,
+                    phase,
+                    position,
+                    predicted_position: None,
+                    force: None,
+                    timestamp,
+                };
+                self.fling_guard.borrow_mut().relay(
+                    event,
+                    || self.next_touch_id(),
+                    |event| {
+                        callback(PlatformInput::Touch(event));
+                    },
+                );
+            }
+        };
+        if phase == gpui::TouchPhase::Moved && !event.is_null() {
+            // The samples UIKit took since the last callback, oldest first; the
+            // list ends with the touch itself. nil (no list) is the touch alone.
+            // SAFETY: `event` is the UIEvent of this callback and `touch` one of
+            // its touches.
+            let coalesced: *mut AnyObject =
+                unsafe { msg_send![event, coalescedTouchesForTouch: touch] };
+            if !coalesced.is_null() {
+                let count: usize = unsafe { msg_send![coalesced, count] };
+                for i in 0..count {
+                    let sample: *mut AnyObject = unsafe { msg_send![coalesced, objectAtIndex: i] };
+                    send(sample);
+                }
+            }
         }
+        // The touch itself: the only sample of a began, ended or cancelled touch,
+        // and a moved touch's newest, unless the coalesced list ended with it
+        // (then it is not later than the last sent and is skipped).
+        send(touch);
         if matches!(phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled) {
             self.active_touches.borrow_mut().remove(&key);
         }

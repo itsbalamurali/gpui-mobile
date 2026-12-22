@@ -85,6 +85,8 @@ pub mod packages;
 pub(crate) mod pinch;
 pub mod platform_view;
 pub mod target_platform;
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) mod touch_time;
 
 // ── System chrome (status bar / navigation bar) styling ──────────────────────
 
