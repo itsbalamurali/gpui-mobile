@@ -590,18 +590,23 @@ impl AndroidPlatform {
     /// its Activity is gone, or the app quit.
     ///
     /// The platform itself is never dropped (see `jni::PLATFORM`), so it lets go of
-    /// what it no longer needs. Its windows, with their renderer and atlas, and its
-    /// GPU context are freed once the `App` that still holds them is dropped, and its
-    /// background threads exit. The callbacks go too: the launch callback holds the
-    /// `App` itself when the Activity ended before its window was ready.
+    /// what it no longer needs. Its windows, with their renderer and atlas, its GPU
+    /// context and its text system are freed once the `App` that still holds them is
+    /// dropped, and its background threads exit. The callbacks go too: the launch
+    /// callback holds the `App` itself when the Activity ended before its window was
+    /// ready.
     pub(crate) fn retire(&self) {
         // Taken out under the lock and dropped after it, so nothing they drop runs
         // while the state is locked.
-        let (windows, gpu_context, callbacks, dispatcher) = {
+        let (windows, gpu_context, text_system, callbacks, dispatcher) = {
             let mut state = self.state.lock();
             (
                 std::mem::take(&mut state.windows),
                 std::mem::replace(&mut state.gpu_context, Rc::new(RefCell::new(None))),
+                std::mem::replace(
+                    &mut state.text_system,
+                    Arc::new(CosmicTextSystem::new_without_system_fonts("Roboto")),
+                ),
                 (
                     state.finish_launching.take(),
                     state.quit_callback.take(),
@@ -613,7 +618,7 @@ impl AndroidPlatform {
                 Arc::clone(&state.dispatcher),
             )
         };
-        drop((windows, gpu_context, callbacks));
+        drop((windows, gpu_context, text_system, callbacks));
         dispatcher.retire();
     }
 
