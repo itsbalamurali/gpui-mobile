@@ -683,7 +683,8 @@ pub fn run_event_loop(app: &AndroidApp) {
     // returned so focus/input events have already been drained.
     INIT_WINDOW_DONE.store(false, Ordering::Relaxed);
     // A recreated Activity runs this loop again, on a new thread: drop what the
-    // previous Activity's loop left behind.
+    // previous Activity's loop left behind. `NATIVE_INITIALIZED` too, so that the
+    // new Activity's splash screen waits for its window as on the first launch.
     for flag in [
         &PAUSE_PENDING,
         &RESUME_PENDING,
@@ -692,6 +693,7 @@ pub fn run_event_loop(app: &AndroidApp) {
         &WINDOW_RESIZED_PENDING,
         &CONFIG_CHANGED_PENDING,
         &BACK_DOWN_CONSUMED,
+        &NATIVE_INITIALIZED,
     ] {
         flag.store(false, Ordering::Relaxed);
     }
