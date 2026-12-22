@@ -55,7 +55,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Whether the deferred init-window callback has already been invoked.
@@ -120,7 +120,7 @@ use super::platform::{AndroidPlatform, SharedPlatform};
 
 use jni::objects::{JObject, JString, JValue};
 use jni::JavaVM;
-use std::sync::{atomic::AtomicPtr, Mutex};
+use std::sync::{atomic::AtomicPtr, Condvar, Mutex};
 
 // ── JNI helpers (safe `jni` crate wrappers) ──────────────────────────────────
 
@@ -278,6 +278,66 @@ thread_local! {
     /// here, so an `android_main` keeps to its own platform even once a later
     /// Activity's `android_main` has installed another.
     static OWN_PLATFORM: Cell<Option<&'static Arc<AndroidPlatform>>> = const { Cell::new(None) };
+
+    /// This thread's count in [`MAIN_THREADS`], if [`init_platform`] ran here.
+    static MAIN_THREAD: Cell<Option<MainThread>> = const { Cell::new(None) };
+}
+
+/// How many `android_main` threads have called [`init_platform`] and not exited yet.
+static MAIN_THREADS: Mutex<usize> = Mutex::new(0);
+
+/// Notified when an `android_main` thread exits, see [`MainThread`].
+static MAIN_THREAD_EXITED: Condvar = Condvar::new();
+
+/// One count in [`MAIN_THREADS`], held in [`MAIN_THREAD`] and given back when the
+/// thread exits: after its `android_main` has returned, so after its `App` has been
+/// dropped, with its windows and its GPU device.
+struct MainThread;
+
+impl MainThread {
+    fn count() -> Self {
+        *lock(&MAIN_THREADS) += 1;
+        MainThread
+    }
+}
+
+impl Drop for MainThread {
+    fn drop(&mut self) {
+        *lock(&MAIN_THREADS) -= 1;
+        MAIN_THREAD_EXITED.notify_all();
+    }
+}
+
+/// Waits, two seconds at most, until the `android_main` threads that called
+/// [`init_platform`] before this one have exited.
+///
+/// When Android starts the new Activity before it destroys the old one, the old
+/// loop leaves once the new platform is installed, but its `App` is dropped only
+/// when its `android_main` returns. Until then, the two loops would share this
+/// module's statics, and both `App`s would hold a GPU device: on the Android
+/// emulator, destroying one while the other was in use aborted the emulator.
+fn wait_for_earlier_main_threads() {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(2);
+    let mut threads = lock(&MAIN_THREADS);
+    // This thread holds one count.
+    if *threads <= 1 {
+        return;
+    }
+    while *threads > 1 {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            log::warn!("init_platform: an earlier android_main is still running after 2 s");
+            return;
+        };
+        threads = MAIN_THREAD_EXITED
+            .wait_timeout(threads, left)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
+    log::info!(
+        "init_platform: waited {:?} for an earlier android_main to return",
+        start.elapsed()
+    );
 }
 
 /// Locks `mutex`, also after a thread panicked while holding it: the values in these
@@ -1448,7 +1508,8 @@ pub fn install_panic_hook() {
 ///
 /// Android can also start the new Activity before it destroys the old one, for one
 /// with an intent that clears the task. The old `android_main`'s loop then leaves as
-/// soon as this call has installed the new platform.
+/// soon as this call has installed the new platform, and this call returns once that
+/// `android_main` has returned, two seconds at most.
 pub fn init_platform(app: &AndroidApp) -> &'static Arc<AndroidPlatform> {
     if let Some(platform) = OWN_PLATFORM.with(Cell::get) {
         log::warn!("init_platform: this thread has a platform already — duplicate init_platform?");
@@ -1464,12 +1525,14 @@ pub fn init_platform(app: &AndroidApp) -> &'static Arc<AndroidPlatform> {
     log::info!("init_platform: AndroidPlatform created");
 
     OWN_PLATFORM.with(|own| own.set(Some(platform)));
+    MAIN_THREAD.with(|thread| thread.set(Some(MainThread::count())));
     if let Some(earlier) = lock(&PLATFORM).replace(platform) {
         // An earlier `android_main` has not ended its loop: wake it, in case it is
         // still running, so that it leaves now (see `run_event_loop`).
         log::warn!("init_platform: replaced the platform of an earlier android_main");
         earlier.foreground_executor().wake_looper();
     }
+    wait_for_earlier_main_threads();
     platform
 }
 
