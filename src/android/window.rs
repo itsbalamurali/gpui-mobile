@@ -325,6 +325,9 @@ struct WindowState {
     /// and the bottom inset accounts for the navigation bar / gesture area.
     safe_area_insets: SafeAreaInsets,
 
+    /// The region the soft keyboard covers, in physical (device) pixels.
+    ime_insets: SafeAreaInsets,
+
     /// Current appearance.
     appearance: WindowAppearance,
 
@@ -449,6 +452,7 @@ impl AndroidWindow {
             height,
             scale_factor,
             safe_area_insets: SafeAreaInsets::default(),
+            ime_insets: SafeAreaInsets::default(),
             appearance: WindowAppearance::Light,
             is_active: true,
             transparent,
@@ -484,6 +488,7 @@ impl AndroidWindow {
             height,
             scale_factor,
             safe_area_insets: SafeAreaInsets::default(),
+            ime_insets: SafeAreaInsets::default(),
             appearance: WindowAppearance::Light,
             is_active: false,
             transparent: false,
@@ -1102,10 +1107,42 @@ impl AndroidWindow {
             insets.left,
             insets.right,
         );
+        self.notify_insets_changed(logical);
+    }
+
+    /// The region the soft keyboard covers, in logical pixels.
+    pub fn ime_insets_logical(&self) -> SafeAreaInsets {
+        let state = self.state.lock();
+        state.ime_insets.to_logical(state.scale_factor)
+    }
+
+    /// Update the region the soft keyboard covers: `(left, top, right, bottom)` in
+    /// physical pixels, all zero while it is hidden.
+    /// Fires the safe-area callback when the result changes.
+    pub fn update_ime_insets(&self, (left, top, right, bottom): (i32, i32, i32, i32)) {
+        let insets = SafeAreaInsets {
+            top: top as f32,
+            bottom: bottom as f32,
+            left: left as f32,
+            right: right as f32,
+        };
+        let safe_area = {
+            let mut state = self.state.lock();
+            if insets == state.ime_insets {
+                return;
+            }
+            state.ime_insets = insets;
+            state.safe_area_insets.to_logical(state.scale_factor)
+        };
+        log::info!("ime_insets updated: bottom={bottom} (physical px)");
+        self.notify_insets_changed(safe_area);
+    }
+
+    fn notify_insets_changed(&self, safe_area: SafeAreaInsets) {
         // Fire the callback outside the lock: it calls back into GPUI.
         let cb = self.state.lock().safe_area_callback.take();
         if let Some(mut cb) = cb {
-            cb(logical);
+            cb(safe_area);
             let mut state = self.state.lock();
             if state.safe_area_callback.is_none() {
                 state.safe_area_callback = Some(cb);
@@ -1195,7 +1232,7 @@ impl AndroidWindow {
         self.state.lock().appearance_callback = Some(Box::new(cb));
     }
 
-    /// Register a callback invoked when the safe area changes.
+    /// Register a callback invoked when the safe area or the keyboard's region changes.
     pub fn on_safe_area_change<F>(&self, cb: F)
     where
         F: FnMut(SafeAreaInsets) + Send + 'static,
@@ -1304,15 +1341,17 @@ fn merge_safe_area(
     }
 }
 
-/// The safe area as GPUI's window insets.
-fn window_insets(safe_area: SafeAreaInsets) -> gpui::WindowInsets {
+/// The safe area and the keyboard's region as GPUI's window insets.
+fn window_insets(safe_area: SafeAreaInsets, ime: SafeAreaInsets) -> gpui::WindowInsets {
+    let edges = |insets: SafeAreaInsets| gpui::Edges {
+        top: gpui::px(insets.top),
+        right: gpui::px(insets.right),
+        bottom: gpui::px(insets.bottom),
+        left: gpui::px(insets.left),
+    };
     gpui::WindowInsets {
-        safe_area: gpui::Edges {
-            top: gpui::px(safe_area.top),
-            right: gpui::px(safe_area.right),
-            bottom: gpui::px(safe_area.bottom),
-            left: gpui::px(safe_area.left),
-        },
+        safe_area: edges(safe_area),
+        ime: edges(ime),
         ..Default::default()
     }
 }
@@ -1896,7 +1935,10 @@ impl PlatformWindow for AndroidPlatformWindow {
     }
 
     fn insets(&self) -> gpui::WindowInsets {
-        window_insets(self.window.safe_area_insets_logical())
+        window_insets(
+            self.window.safe_area_insets_logical(),
+            self.window.ime_insets_logical(),
+        )
     }
 
     fn on_insets_changed(&self, callback: Box<dyn FnMut(gpui::WindowInsets)>) {
@@ -1904,9 +1946,14 @@ impl PlatformWindow for AndroidPlatformWindow {
         let send_callback: Box<dyn FnMut(gpui::WindowInsets) + Send> =
             unsafe { std::mem::transmute(callback) };
         let send_callback = Mutex::new(send_callback);
+        // Weak: the window owns this callback.
+        let window = Arc::downgrade(&self.window);
         self.window.on_safe_area_change(move |safe_area| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
             let mut cb = send_callback.lock();
-            cb(window_insets(safe_area));
+            cb(window_insets(safe_area, window.ime_insets_logical()));
         });
     }
 
@@ -2304,6 +2351,26 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!((seen[0].top, seen[0].bottom), (68.0, 32.0));
         assert_eq!((seen[1].top, seen[1].bottom), (0.0, 0.0));
+    }
+
+    #[test]
+    fn keyboard_is_an_ime_inset_and_fires_once_per_change() {
+        let w = AndroidWindow::headless(1080, 2400, 2.0);
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fired_clone = fired.clone();
+        w.on_safe_area_change(move |_| {
+            fired_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+
+        w.update_ime_insets((0, 0, 0, 800));
+        w.update_ime_insets((0, 0, 0, 800));
+        let insets = window_insets(w.safe_area_insets_logical(), w.ime_insets_logical());
+        assert_eq!(insets.ime.bottom, gpui::px(400.0));
+        assert_eq!(insets.safe_area.bottom, gpui::px(0.0));
+
+        w.update_ime_insets((0, 0, 0, 0));
+        assert_eq!(w.ime_insets_logical(), SafeAreaInsets::default());
+        assert_eq!(fired.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[test]
