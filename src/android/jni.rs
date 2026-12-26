@@ -1057,10 +1057,13 @@ pub(crate) fn query_display_refresh_rates() -> Option<(f32, f32)> {
     .ok()
 }
 
-/// System-bar and display-cutout insets of the Activity window, in physical
-/// pixels as `(left, top, right, bottom)`. `None` when the decor view has no
-/// root insets yet or a JNI call fails.
-fn query_system_bar_insets() -> Option<(i32, i32, i32, i32)> {
+/// `(left, top, right, bottom)` in physical pixels.
+type EdgeInsets = (i32, i32, i32, i32);
+
+/// Insets of the Activity window: the system bars with the display cutout, then the
+/// soft keyboard. `None` when the decor view has no root insets yet or a JNI call
+/// fails.
+fn query_root_insets() -> Option<(EdgeInsets, EdgeInsets)> {
     with_env(|env| {
         let activity_obj = activity(env)?;
         macro_rules! object {
@@ -1095,23 +1098,55 @@ fn query_system_bar_insets() -> Option<(i32, i32, i32, i32)> {
                     })?
             };
         }
-        Ok((
+        let system_bars = (
             edge!("getSystemWindowInsetLeft"),
             edge!("getSystemWindowInsetTop"),
             edge!("getSystemWindowInsetRight"),
             edge!("getSystemWindowInsetBottom"),
-        ))
+        );
+        let ime = ime_insets(env, &insets).unwrap_or_else(|e| {
+            env.exception_clear();
+            log::debug!("no keyboard insets: {e}");
+            EdgeInsets::default()
+        });
+        Ok((system_bars, ime))
     })
     .ok()
 }
 
-/// Recompute the window's safe area from the content rect and the system bars.
+/// The keyboard's part of `insets`, a `WindowInsets`. Fails below API 30, which has no
+/// `WindowInsets.Type`.
+fn ime_insets(env: &mut jni::Env<'_>, insets: &JObject<'_>) -> jni::errors::Result<EdgeInsets> {
+    let types = env.find_class(jni::jni_str!("android/view/WindowInsets$Type"))?;
+    let ime = env
+        .call_static_method(&types, jni::jni_str!("ime"), jni::jni_sig!("()I"), &[])?
+        .i()?;
+    let ime = env
+        .call_method(
+            insets,
+            jni::jni_str!("getInsets"),
+            jni::jni_sig!("(I)Landroid/graphics/Insets;"),
+            &[JValue::Int(ime)],
+        )?
+        .l()?;
+    let mut edge = |name| env.get_field(&ime, name, jni::jni_sig!("I"))?.i();
+    Ok((
+        edge(jni::jni_str!("left"))?,
+        edge(jni::jni_str!("top"))?,
+        edge(jni::jni_str!("right"))?,
+        edge(jni::jni_str!("bottom"))?,
+    ))
+}
+
+/// Recompute the window's safe area from the content rect and the system bars, and
+/// the region that the keyboard covers.
 fn refresh_safe_area(app: &AndroidApp, win: &super::window::AndroidWindow) {
     let cr = app.content_rect();
-    win.update_safe_area(
-        (cr.left, cr.top, cr.right, cr.bottom),
-        query_system_bar_insets(),
-    );
+    let (system_bars, ime) = query_root_insets().unzip();
+    win.update_safe_area((cr.left, cr.top, cr.right, cr.bottom), system_bars);
+    if let Some(ime) = ime {
+        win.update_ime_insets(ime);
+    }
 }
 
 /// Pause all platform views when the app goes to background.
@@ -1878,6 +1913,21 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeA11yClient
     connected: u8,
 ) {
     super::a11y::clients_changed(connected != 0);
+}
+
+/// `GpuiInputActivity`'s listener for window insets: the system bars or the keyboard
+/// changed. NativeActivity reports only the content rect, which the keyboard does not
+/// change when the window is edge to edge.
+///
+/// # Safety
+/// Called by JNI on the UI thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeInsetsChanged(
+    _env: *mut c_void,
+    _class: *mut c_void,
+) {
+    WINDOW_RESIZED_PENDING.store(true, Ordering::Relaxed);
+    super::frame_source::wake();
 }
 
 /// `GpuiInputActivity`'s layout listener on the accessibility host view: where
