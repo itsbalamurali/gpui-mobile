@@ -55,10 +55,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # ── shared deps (all platforms) ──────────────────────────────────────────────
 
 [dependencies]
-anyhow       = "1"
-log          = { version = "0.4", features = ["kv_unstable_serde", "serde"] }
-parking_lot  = "0.12"
-futures      = "0.3"
+anyhow          = "1"
+log             = { version = "0.4", features = ["kv_unstable_serde", "serde"] }
+mobile-ime-core = "0.1.1"
+parking_lot     = "0.12"
+futures         = "0.3"
 raw-window-handle = "0.6"
 
 # ── GPUI core crate (provides Platform trait, event types, geometry, etc.) ───
