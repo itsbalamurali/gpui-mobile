@@ -155,6 +155,14 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
         />
 
+        <!-- Hands the files passed to open_with_system to the app that opens them. -->
+        <provider
+            android:name="dev.gpui.mobile.GpuiOpener"
+            android:authorities="${applicationId}.gpui.opener"
+            android:exported="false"
+            android:grantUriPermissions="true"
+        />
+
     </application>
 
 </manifest>
