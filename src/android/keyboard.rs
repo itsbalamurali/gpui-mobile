@@ -155,6 +155,13 @@ pub const AKEYCODE_VOLUME_UP: i32 = 24;
 pub const AKEYCODE_VOLUME_DOWN: i32 = 25;
 pub const AKEYCODE_VOLUME_MUTE: i32 = 164;
 pub const AKEYCODE_MENU: i32 = 82;
+pub const AKEYCODE_HEADSETHOOK: i32 = 79;
+pub const AKEYCODE_MEDIA_PLAY_PAUSE: i32 = 85;
+pub const AKEYCODE_MEDIA_STOP: i32 = 86;
+pub const AKEYCODE_MEDIA_NEXT: i32 = 87;
+pub const AKEYCODE_MEDIA_PREVIOUS: i32 = 88;
+pub const AKEYCODE_MEDIA_PLAY: i32 = 126;
+pub const AKEYCODE_MEDIA_PAUSE: i32 = 127;
 
 // ── Android key actions ──────────────────────────────────────────────────────
 
@@ -181,6 +188,24 @@ pub fn android_meta_to_modifiers(meta_state: i32) -> Modifiers {
 /// Check whether Caps Lock is active from a meta-state bitmask.
 pub fn android_meta_caps_lock(meta_state: i32) -> bool {
     meta_state & AMETA_CAPS_LOCK_ON != 0
+}
+
+/// Whether Android itself acts on this key: it changes the volume or controls
+/// what is playing. GPUI has no name for these keys.
+pub fn is_system_audio_key(key_code: i32) -> bool {
+    matches!(
+        key_code,
+        AKEYCODE_VOLUME_UP
+            | AKEYCODE_VOLUME_DOWN
+            | AKEYCODE_VOLUME_MUTE
+            | AKEYCODE_HEADSETHOOK
+            | AKEYCODE_MEDIA_PLAY_PAUSE
+            | AKEYCODE_MEDIA_STOP
+            | AKEYCODE_MEDIA_NEXT
+            | AKEYCODE_MEDIA_PREVIOUS
+            | AKEYCODE_MEDIA_PLAY
+            | AKEYCODE_MEDIA_PAUSE
+    )
 }
 
 /// Convert an Android key code to a GPUI key name string.
