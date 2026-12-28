@@ -86,7 +86,7 @@ wgpu = "31.0.1"
 
 # Text / font stack
 pathfinder_geometry = "0.5"
-smallvec            = { version = "1.6", features = ["union", "const_new"] }
+smallvec            = { version = "2.0", features = ["union", "const_new"] }
 
 # font-kit (same registry package as gpui_renderer_wgpu uses)
 font-kit = { package = "zed-font-kit", version = "=0.3.0" }
