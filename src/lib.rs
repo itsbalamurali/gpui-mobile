@@ -73,6 +73,7 @@ pub use gpui;
 // ── shared modules ───────────────────────────────────────────────────────────
 
 pub mod components;
+pub mod fingers;
 #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 pub(crate) mod fling_guard;
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]

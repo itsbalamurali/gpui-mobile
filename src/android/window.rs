@@ -1731,6 +1731,7 @@ impl PlatformWindow for AndroidPlatformWindow {
                         })
                     });
                 let ending = matches!(phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled);
+                crate::fingers::note(touch.id as i32, ending, touch.x / scale, touch.y / scale);
                 let mut cb = cb.lock();
                 // A pinch that ends goes out before the touch that ends it, so a view that
                 // ignores the first finger's drag while pinching ends the pinch first.
