@@ -43,6 +43,10 @@ public class GpuiInputActivity extends NativeActivity {
             throw new IllegalStateException(error);
         }
         super.onCreate(state);
+        getWindow().getDecorView().setOnApplyWindowInsetsListener((view, insets) -> {
+            nativeInsetsChanged();
+            return view.onApplyWindowInsets(insets);
+        });
         AccessibilityManager manager = (AccessibilityManager) getSystemService(ACCESSIBILITY_SERVICE);
         if (manager != null) manager.addAccessibilityStateChangeListener(a11yListener);
     }
@@ -308,6 +312,8 @@ public class GpuiInputActivity extends NativeActivity {
     }
 
     private static native void nativeIme(long session, int kind, String text, int start, int end);
+
+    private static native void nativeInsetsChanged();
 
     private static native void nativeA11yClients(boolean connected);
 
