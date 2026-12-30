@@ -57,7 +57,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [dependencies]
 anyhow       = "1"
 log          = { version = "0.4", features = ["kv_unstable_serde", "serde"] }
-parking_lot  = "0.12"
+parking_lot  = "0.13"
 futures      = "0.3"
 raw-window-handle = "0.6"
 
