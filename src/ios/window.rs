@@ -352,13 +352,13 @@ fn register_text_input_view_class() -> &'static AnyClass {
 
             if is_marked {
                 let selected: super::text_input::ObjcNSRange = msg_send![this, selectedRange];
-                if let Some(handler) = window.input_handler.borrow_mut().as_mut() {
+                window.with_input_handler(|handler| {
                     handler.replace_and_mark_text_in_range(
                         None,
                         &text_string,
                         Some(selected.location..selected.location + selected.length),
                     );
-                }
+                });
                 // Legacy string callbacks receive only committed text. Sending
                 // each pinyin update would otherwise append duplicate syllables.
             } else if was_marked || !text_string.is_empty() {
@@ -370,9 +370,13 @@ fn register_text_input_view_class() -> &'static AnyClass {
                 *(*this).get_mut_ivar::<usize>("gpui_edit_depth") -= 1;
 
                 if was_marked {
-                    if let Some(handler) = window.input_handler.borrow_mut().as_mut() {
-                        handler.replace_text_in_range(None, &text_string);
-                        handler.unmark_text();
+                    if window
+                        .with_input_handler(|handler| {
+                            handler.replace_text_in_range(None, &text_string);
+                            handler.unmark_text();
+                        })
+                        .is_some()
+                    {
                         return;
                     }
                 }
@@ -600,6 +604,10 @@ pub(crate) struct IosWindow {
     scale_factor: Cell<f32>,
     /// Input handler for text input
     input_handler: RefCell<Option<PlatformInputHandler>>,
+    /// Focus lease domain tying native UITextView composition to the active handler
+    ime_focus: RefCell<mobile_ime_core::Focus>,
+    /// Monotonic counter distinguishing consecutive `set_input_handler` activations
+    ime_activation: Cell<u64>,
     /// Callback for frame requests
     /// Note: pub(super) to allow ffi.rs to access this for the display link callback
     pub(super) request_frame_callback: RefCell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
@@ -756,6 +764,8 @@ impl IosWindow {
                 bounds: Cell::new(screen_bounds),
                 scale_factor: Cell::new(scale_factor),
                 input_handler: RefCell::new(None),
+                ime_focus: RefCell::new(mobile_ime_core::Focus::new()),
+                ime_activation: Cell::new(0),
                 request_frame_callback: RefCell::new(None),
                 frame_demand: Rc::new(FrameDemand::default()),
                 input_callback: RefCell::new(None),
@@ -1129,14 +1139,26 @@ impl IosWindow {
     /// to avoid re-entering GPUI event dispatch.
     pub fn hide_keyboard(&self) {
         log::info!("GPUI iOS: Hiding keyboard");
+        self.reset_native_composition();
         unsafe {
-            let _: () = msg_send![self.text_input_view, gpuiResetComposition];
             let _: () = msg_send![self.text_input_view,
                 performSelector: sel!(resignFirstResponder),
                 withObject: ptr::null::<AnyObject>(),
                 afterDelay: 0.0_f64
             ];
         }
+    }
+
+    fn reset_native_composition(&self) {
+        if !self.text_input_view.is_null() {
+            unsafe {
+                let _: () = msg_send![self.text_input_view, gpuiResetComposition];
+            }
+        }
+    }
+
+    fn with_input_handler<R>(&self, f: impl FnOnce(&mut PlatformInputHandler) -> R) -> Option<R> {
+        with_leased_slot(&self.ime_focus, &self.input_handler, f)
     }
 
     /// Handle text input from the software keyboard
@@ -1164,11 +1186,14 @@ impl IosWindow {
             let dispatched = crate::dispatch_text_input(&text_str);
 
             // Try the input handler (for GPUI's built-in text fields)
-            if !dispatched {
-                if let Some(handler) = self.input_handler.borrow_mut().as_mut() {
-                    handler.replace_text_in_range(None, &text_str);
-                    return;
-                }
+            if !dispatched
+                && self
+                    .with_input_handler(|handler| {
+                        handler.replace_text_in_range(None, &text_str);
+                    })
+                    .is_some()
+            {
+                return;
             }
 
             // Send key events through GPUI's input callback.
@@ -1462,6 +1487,16 @@ impl PlatformWindow for IosWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        self.reset_native_composition();
+        let activation = self.ime_activation.get().wrapping_add(1);
+        self.ime_activation.set(activation);
+        self.ime_focus
+            .borrow_mut()
+            .activate(mobile_ime_core::Owner {
+                window: self.window as usize as u64,
+                editor: 0,
+                activation,
+            });
         *self.input_handler.borrow_mut() = Some(input_handler);
     }
 
@@ -1474,7 +1509,15 @@ impl PlatformWindow for IosWindow {
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.input_handler.borrow_mut().take()
+        let taken = self.input_handler.borrow_mut().take();
+        if taken.is_some() {
+            let current = self.ime_focus.borrow().current();
+            if let Some(lease) = current {
+                self.ime_focus.borrow_mut().release(lease);
+            }
+            self.reset_native_composition();
+        }
+        taken
     }
 
     fn prompt(
@@ -1794,6 +1837,24 @@ impl PlatformAtlas for FallbackAtlas {
     }
 }
 
+fn with_leased_slot<T, R>(
+    focus: &RefCell<mobile_ime_core::Focus>,
+    slot: &RefCell<Option<T>>,
+    f: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    let lease = focus.borrow().current()?;
+    let mut item = slot.borrow_mut().take()?;
+    let result = f(&mut item);
+    let current_owner = focus.borrow().current().map(mobile_ime_core::Lease::owner);
+    if focus.borrow().accepts(lease, current_owner) {
+        let mut current = slot.borrow_mut();
+        if current.is_none() {
+            *current = Some(item);
+        }
+    }
+    Some(result)
+}
+
 fn step_pinch_delta(last: &Cell<Option<f32>>, phase: gpui::TouchPhase, scale: f32) -> Option<f32> {
     match phase {
         gpui::TouchPhase::Started => {
@@ -1817,9 +1878,38 @@ fn step_pinch_delta(last: &Cell<Option<f32>>, phase: gpui::TouchPhase, scale: f3
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
-    use super::step_pinch_delta;
+    use super::{step_pinch_delta, with_leased_slot};
+
+    #[test]
+    fn with_leased_slot_allows_reentrant_handler_switch_without_overwriting() {
+        let focus = RefCell::new(mobile_ime_core::Focus::new());
+        let slot: RefCell<Option<&'static str>> = RefCell::new(Some("field_a"));
+        let owner_a = mobile_ime_core::Owner {
+            window: 1,
+            editor: 0,
+            activation: 1,
+        };
+        let owner_b = mobile_ime_core::Owner {
+            window: 1,
+            editor: 0,
+            activation: 2,
+        };
+        let lease_a = focus.borrow_mut().activate(owner_a);
+
+        // Simulate a GPUI IME callback that switches focus to field_b mid-callback.
+        let seen = with_leased_slot(&focus, &slot, |active| {
+            let before = *active;
+            focus.borrow_mut().activate(owner_b);
+            *slot.borrow_mut() = Some("field_b");
+            before
+        });
+
+        assert_eq!(seen, Some("field_a"));
+        assert_eq!(*slot.borrow(), Some("field_b"));
+        assert!(!focus.borrow_mut().release(lease_a));
+    }
 
     #[test]
     fn step_pinch_delta_tracks_incremental_log_scale() {
