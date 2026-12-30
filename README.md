@@ -25,6 +25,13 @@ native `InputConnection`. Include `GpuiInputActivity.java` and retain the usual
 example manifest. The picker imports documents into app cache before returning
 filesystem paths; it does not require broad storage permissions.
 
+`open_url` and `open_with_system` need `GpuiOpener.java`, and credentials need
+`GpuiCredentials.java`. To open files, also register `GpuiOpener` as a provider
+with the authority `${applicationId}.gpui.opener`, as shown in the example
+manifest. Credentials are encrypted with a key in the Android Keystore, which a
+backup does not carry over: exclude `gpui-credentials.xml` from backups, or set
+`android:allowBackup="false"`.
+
 ## Accessibility (Android)
 
 GPUI's accessibility tree is exposed to TalkBack and to UiAutomator (`uiautomator dump`,
@@ -47,8 +54,8 @@ package. They ship with the crate:
 - Each package keeps its own helpers in `src/packages/<name>/java/`, for
   example `src/packages/clipboard/java/dev/gpui/mobile/GpuiClipboard.java`.
 - Classes used by the core or by more than one package (`GpuiActivity`,
-  `GpuiInputActivity`, `GpuiPathPicker`, `GpuiPickerActivity`,
-  `GpuiPlatformView`) are in `src/android/java/`.
+  `GpuiCredentials`, `GpuiInputActivity`, `GpuiOpener`, `GpuiPathPicker`,
+  `GpuiPickerActivity`, `GpuiPlatformView`) are in `src/android/java/`.
 
 An app adds the `java` folder of each package it enables to its Gradle source
 set.
