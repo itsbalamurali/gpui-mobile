@@ -123,7 +123,8 @@ public class GpuiInputActivity extends NativeActivity {
                 case 2: type = InputType.TYPE_CLASS_PHONE; break;
                 case 3: type = InputType.TYPE_CLASS_NUMBER; break;
                 case 4: type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI; break;
-                case 5: type = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL; break;
+                case 5: type = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL
+                        | InputType.TYPE_NUMBER_FLAG_SIGNED; break;
             }
             input.setInputType(type);
             input.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
