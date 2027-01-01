@@ -4,6 +4,7 @@ import android.app.NativeActivity;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.text.Editable;
+import android.text.InputFilter;
 import android.text.InputType;
 import android.text.Selection;
 import android.text.TextWatcher;
@@ -38,7 +39,10 @@ public class GpuiInputActivity extends NativeActivity {
         try {
             String library = getPackageManager().getActivityInfo(getComponentName(),
                     PackageManager.GET_META_DATA).metaData.getString("android.app.lib_name");
-            if (library != null) System.loadLibrary(library);
+            if (library != null) {
+                System.loadLibrary(library);
+                nativeEnableImeMirror();
+            }
         } catch (PackageManager.NameNotFoundException error) {
             throw new IllegalStateException(error);
         }
@@ -162,10 +166,33 @@ public class GpuiInputActivity extends NativeActivity {
         });
     }
 
+    /** The field changed by other means than the keyboard, or has text when it opens. */
+    public void gpuiSyncInput(long session, long seq, long sync, String text, int start, int end) {
+        runOnUiThread(() -> {
+            if (input != null) input.sync(session, seq, sync, text, start, end);
+        });
+    }
+
+    /**
+     * A copy of the focused field, for the keyboard to read and edit. GPUI's field is the
+     * original: edits of the copy go there as differences, and gpuiSyncInput brings every
+     * other change back. Gboard sends finished letters and suggests words only if it can
+     * read them back from here.
+     *
+     * Until the first gpuiSyncInput of a session, and for good if the app takes text without
+     * a GPUI input handler, this only passes text on and empties itself.
+     */
     private final class InputProxy extends EditText {
         private long session;
         private int depth;
+        private boolean mirrored;
+        // Unfinished text was passed on. Only while not mirrored.
         private boolean marked;
+        // Edits sent in this session, and the last state taken over from GPUI.
+        private long seq, sync;
+        // What GPUI knows of the copy.
+        private String sent = "";
+        private int sentStart, sentEnd, sentMarkedStart = -1, sentMarkedEnd = -1;
 
         InputProxy() {
             super(GpuiInputActivity.this);
@@ -173,11 +200,16 @@ public class GpuiInputActivity extends NativeActivity {
                 public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
                 public void onTextChanged(CharSequence s, int start, int before, int count) {}
                 public void afterTextChanged(Editable text) {
-                    // Hardware keyboards edit the widget directly, outside its
-                    // InputConnection. IME mutations are batched by depth below.
-                    if (depth == 0) { depth++; endEdit(); }
+                    // Hardware keyboards edit the widget directly, outside its InputConnection.
+                    // IME mutations are batched by depth below.
+                    if (depth == 0) report();
                 }
             });
+        }
+
+        @Override protected void onSelectionChanged(int start, int end) {
+            super.onSelectionChanged(start, end);
+            if (mirrored && depth == 0) report();
         }
 
         @Override public boolean onKeyDown(int code, KeyEvent event) {
@@ -189,15 +221,57 @@ public class GpuiInputActivity extends NativeActivity {
         }
 
         void reset(long nextSession) {
-            depth++;
-            getText().clear();
-            marked = false;
             session = nextSession;
+            seq = sync = 0;
+            mirrored = marked = false;
+            replace("", 0, 0);
+        }
+
+        void sync(long forSession, long afterSeq, long nextSync, String text, int start, int end) {
+            // After a newer edit this state is outdated: GPUI sees that from the edit and sends another.
+            if (forSession != session || afterSeq != seq) return;
+            sync = nextSync;
+            mirrored = true;
+            marked = false;
+            if (replace(text, start, end) && hasFocus()) {
+                // The keyboard may hold on to the old text or to a word in progress.
+                ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).restartInput(this);
+            }
+        }
+
+        /** Takes over a state without reporting it. Returns whether more than the selection changed. */
+        private boolean replace(String text, int start, int end) {
+            depth = 1;
+            Editable copy = getText();
+            boolean changed = BaseInputConnection.getComposingSpanStart(copy) >= 0;
+            BaseInputConnection.removeComposingSpans(copy);
+            if (!text.contentEquals(copy)) {
+                changed = true;
+                // A number pad's filter would refuse what it cannot type.
+                InputFilter[] filters = copy.getFilters();
+                copy.setFilters(new InputFilter[0]);
+                copy.replace(0, copy.length(), text);
+                copy.setFilters(filters);
+            }
+            Selection.setSelection(copy, Math.min(start, copy.length()), Math.min(end, copy.length()));
+            sent = text;
+            sentStart = start;
+            sentEnd = end;
+            sentMarkedStart = sentMarkedEnd = -1;
             depth = 0;
+            return changed;
+        }
+
+        private boolean splitsPair(CharSequence text, int at) {
+            return at > 0 && at < text.length() && Character.isHighSurrogate(text.charAt(at - 1))
+                    && Character.isLowSurrogate(text.charAt(at));
         }
 
         private void endEdit() {
-            if (--depth != 0) return;
+            if (--depth == 0) report();
+        }
+
+        private void passOn() {
             Editable text = getText();
             boolean composing = BaseInputConnection.getComposingSpanStart(text) >= 0;
             if (composing || marked || text.length() > 0) {
@@ -211,6 +285,40 @@ public class GpuiInputActivity extends NativeActivity {
                     depth--;
                 }
             }
+        }
+
+        /** Sends GPUI the difference to what it knows. */
+        private void report() {
+            if (!mirrored) {
+                passOn();
+                return;
+            }
+            Editable copy = getText();
+            int a = Math.max(0, Selection.getSelectionStart(copy));
+            int b = Math.max(0, Selection.getSelectionEnd(copy));
+            int start = Math.min(a, b), end = Math.max(a, b);
+            a = BaseInputConnection.getComposingSpanStart(copy);
+            b = BaseInputConnection.getComposingSpanEnd(copy);
+            int markedStart = a == b ? -1 : Math.min(a, b), markedEnd = a == b ? -1 : Math.max(a, b);
+            String text = copy.toString();
+            if (text.equals(sent) && start == sentStart && end == sentEnd
+                    && markedStart == sentMarkedStart && markedEnd == sentMarkedEnd) return;
+
+            // Never split a surrogate pair.
+            int shared = Math.min(text.length(), sent.length()), before = 0, after = 0;
+            while (before < shared && text.charAt(before) == sent.charAt(before)) before++;
+            if (before > 0 && Character.isHighSurrogate(text.charAt(before - 1))) before--;
+            while (after < shared - before
+                    && text.charAt(text.length() - 1 - after) == sent.charAt(sent.length() - 1 - after)) after++;
+            if (after > 0 && Character.isLowSurrogate(text.charAt(text.length() - after))) after--;
+
+            nativeImeEdit(session, ++seq, sync, before, sent.length() - after,
+                    text.substring(before, text.length() - after), start, end, markedStart, markedEnd);
+            sent = text;
+            sentStart = start;
+            sentEnd = end;
+            sentMarkedStart = markedStart;
+            sentMarkedEnd = markedEnd;
         }
 
         @Override public boolean onKeyPreIme(int code, KeyEvent event) {
@@ -256,6 +364,9 @@ public class GpuiInputActivity extends NativeActivity {
                 }
                 @Override public boolean commitText(CharSequence text, int cursor) {
                     if (connectionSession != session) return false;
+                    // Gboard corrects the word in the same batch. Enter goes on its own, so that a
+                    // field can tell it from text.
+                    if (mirrored && "\n".contentEquals(text)) report();
                     depth++;
                     try { return super.commitText(text, cursor); }
                     finally { endEdit(); }
@@ -272,6 +383,17 @@ public class GpuiInputActivity extends NativeActivity {
                         nativeIme(session, 2, "", before, after);
                         return true;
                     }
+                    Editable copy = getText();
+                    int start = Math.min(Selection.getSelectionStart(copy), Selection.getSelectionEnd(copy));
+                    int end = Math.max(Selection.getSelectionStart(copy), Selection.getSelectionEnd(copy));
+                    int marked = BaseInputConnection.getComposingSpanStart(copy);
+                    if (marked >= 0) {
+                        start = Math.min(start, marked);
+                        end = Math.max(end, BaseInputConnection.getComposingSpanEnd(copy));
+                    }
+                    // Never split a surrogate pair.
+                    if (splitsPair(copy, start - before)) before++;
+                    if (splitsPair(copy, end + after)) after++;
                     depth++;
                     try { return super.deleteSurroundingText(before, after); }
                     finally { endEdit(); }
@@ -289,7 +411,11 @@ public class GpuiInputActivity extends NativeActivity {
                 @Override public boolean sendKeyEvent(KeyEvent event) {
                     if (connectionSession != session) return false;
                     if (event.getKeyCode() == KeyEvent.KEYCODE_DEL) {
-                        if (event.getAction() == KeyEvent.ACTION_DOWN) deleteSurroundingText(1, 0);
+                        // Deletes the selection, or a whole character. Not through super: it
+                        // would queue the key, and letters typed after it could arrive first.
+                        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                            InputProxy.this.onKeyDown(event.getKeyCode(), event);
+                        }
                         return true;
                     }
                     if (event.getKeyCode() == KeyEvent.KEYCODE_ENTER) {
@@ -312,6 +438,11 @@ public class GpuiInputActivity extends NativeActivity {
     }
 
     private static native void nativeIme(long session, int kind, String text, int start, int end);
+
+    private static native void nativeEnableImeMirror();
+
+    private static native void nativeImeEdit(long session, long seq, long sync, int start, int end,
+            String text, int selectionStart, int selectionEnd, int markedStart, int markedEnd);
 
     private static native void nativeInsetsChanged();
 

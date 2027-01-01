@@ -36,6 +36,9 @@
 //! (`gpuiShowKeyboard`, `gpuiHideKeyboard`, `gpuiResetComposition`); `GpuiInputActivity`
 //! in the example project is the reference implementation.
 //!
+//! Optional, but some keyboards (Gboard) suggest no words without it: call
+//! [`enable_ime_mirror`], and expose `gpuiSyncInput`.
+//!
 //! # Threading contract
 //!
 //! - `render thread` — owns the `ALooper`, the `AndroidPlatform`, GPUI's `App` and the
@@ -445,6 +448,25 @@ pub fn ime_event(session: u64, kind: i32, text: String, start: usize, end: usize
         start,
         end,
     });
+}
+
+pub use super::text_input::ImeEdit;
+
+/// Keep the host's copy of the focused field up to date, so that a keyboard can
+/// read the text around the cursor. Call it before the first window opens.
+///
+/// The Activity must then have `gpuiSyncInput(long session, long seq, long sync,
+/// String text, int selectionStart, int selectionEnd)`, which replaces its copy
+/// if it made no edit after `seq`. From the first such call of a session on, it
+/// reports edits of the copy with [`ime_edit`] instead of [`ime_event`].
+pub fn enable_ime_mirror() {
+    super::text_input::MIRRORED.store(true, Ordering::Release);
+}
+
+/// Forward an edit of the host's copy of the field. Like [`ime_event`], it is
+/// queued and safe to call from the Java UI thread.
+pub fn ime_edit(edit: ImeEdit) {
+    super::text_input::enqueue_edit(edit);
 }
 
 pub fn resumed() {

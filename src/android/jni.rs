@@ -1878,6 +1878,39 @@ pub(super) fn reset_keyboard_composition() {
     });
 }
 
+/// Sends the focused field's text and selection to the host's copy of it.
+pub(super) fn sync_input(
+    session: u64,
+    seq: u64,
+    sync: u64,
+    text: &str,
+    selection: &std::ops::Range<usize>,
+) {
+    let result = with_env(|env| {
+        let activity = activity(env)?;
+        let text = env.new_string(text).map_err(|e| e.to_string())?;
+        let result = env.call_method(
+            &activity,
+            jni::jni_str!("gpuiSyncInput"),
+            jni::jni_sig!("(JJJLjava/lang/String;II)V"),
+            &[
+                JValue::Long(session as i64),
+                JValue::Long(seq as i64),
+                JValue::Long(sync as i64),
+                JValue::Object(&text),
+                JValue::Int(selection.start as i32),
+                JValue::Int(selection.end as i32),
+            ],
+        );
+        env.exception_clear();
+        result.map_err(|e| e.to_string())?;
+        Ok(())
+    });
+    if let Err(error) = result {
+        log::warn!("gpuiSyncInput: {error}");
+    }
+}
+
 /// Receive Java InputConnection updates without touching GPUI on the UI thread.
 ///
 /// # Safety
@@ -1900,6 +1933,54 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeIme(
             text: get_string(env, &text),
             start: start.max(0) as usize,
             end: end.max(0) as usize,
+        });
+        Ok(())
+    });
+}
+
+/// `GpuiInputActivity` keeps a copy of the focused field and has `gpuiSyncInput`.
+/// An app that still packages an older copy of the class does not call this.
+///
+/// # Safety
+/// Called by JNI on the UI thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeEnableImeMirror(
+    _env: *mut c_void,
+    _class: *mut c_void,
+) {
+    super::host::enable_ime_mirror();
+}
+
+/// An edit of `GpuiInputActivity`'s copy of the field. `marked_start` is -1 without
+/// a word in progress.
+///
+/// # Safety
+/// Called by JNI with a valid Java string and JNI call frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeImeEdit(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    session: i64,
+    seq: i64,
+    sync: i64,
+    start: i32,
+    end: i32,
+    text: *mut c_void,
+    selection_start: i32,
+    selection_end: i32,
+    marked_start: i32,
+    marked_end: i32,
+) {
+    let _ = with_env(|env| {
+        let text = unsafe { JObject::from_raw(env, text as jni::sys::jobject) };
+        super::text_input::enqueue_edit(super::text_input::ImeEdit {
+            session: session as u64,
+            seq: seq as u64,
+            sync: sync as u64,
+            range: start as usize..end as usize,
+            text: get_string(env, &text),
+            selection: selection_start as usize..selection_end as usize,
+            marked: (marked_start >= 0).then(|| marked_start as usize..marked_end as usize),
         });
         Ok(())
     });
