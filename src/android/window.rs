@@ -53,6 +53,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+use super::mouse::{Mouse, MouseInput};
 use super::{AndroidKeyEvent, Bounds, DevicePixels, Pixels, Point, Size, TouchPoint};
 
 /// Lightweight, owned window handle for wgpu surface creation.
@@ -228,6 +229,9 @@ pub type RequestFrameCallback = Box<dyn FnMut() + Send + 'static>;
 /// Called when a touch event arrives.
 pub type TouchCallback = Box<dyn FnMut(TouchPoint) + Send + 'static>;
 
+/// Called for every event of a mouse or a touchpad.
+pub type MouseCallback = Box<dyn FnMut(MouseInput) + Send + 'static>;
+
 /// Called when the window's active status changes (foreground/background).
 pub type ActiveStatusCallback = Box<dyn FnMut(bool) + Send + 'static>;
 
@@ -353,6 +357,7 @@ struct WindowState {
     // ── callbacks ─────────────────────────────────────────────────────────
     request_frame_callback: Option<RequestFrameCallback>,
     touch_callback: Option<TouchCallback>,
+    mouse_callback: Option<MouseCallback>,
     key_callback: Option<KeyCallback>,
     resize_callback: Option<ResizeCallback>,
     close_callback: Option<CloseCallback>,
@@ -459,6 +464,7 @@ impl AndroidWindow {
             surface_window_addr,
             request_frame_callback: None,
             touch_callback: None,
+            mouse_callback: None,
             key_callback: None,
             resize_callback: None,
             close_callback: None,
@@ -495,6 +501,7 @@ impl AndroidWindow {
             surface_window_addr: 0,
             request_frame_callback: None,
             touch_callback: None,
+            mouse_callback: None,
             key_callback: None,
             resize_callback: None,
             close_callback: None,
@@ -889,6 +896,15 @@ impl AndroidWindow {
         }
     }
 
+    /// Deliver a mouse event to the registered mouse callback.
+    pub fn handle_mouse(&self, input: MouseInput) {
+        let cb = self.state.lock().mouse_callback.take();
+        if let Some(mut cb) = cb {
+            cb(input);
+            self.state.lock().mouse_callback.get_or_insert(cb);
+        }
+    }
+
     /// Deliver a key event to the registered key callback.
     pub fn handle_key_event(&self, event: AndroidKeyEvent) {
         let cb = {
@@ -1199,6 +1215,14 @@ impl AndroidWindow {
         F: FnMut(TouchPoint) + Send + 'static,
     {
         self.state.lock().touch_callback = Some(Box::new(cb));
+    }
+
+    /// Register a callback invoked for each mouse event.
+    pub fn on_mouse<F>(&self, cb: F)
+    where
+        F: FnMut(MouseInput) + Send + 'static,
+    {
+        self.state.lock().mouse_callback = Some(Box::new(cb));
     }
 
     /// Register a callback invoked for each key event.
@@ -1789,6 +1813,20 @@ impl PlatformWindow for AndroidPlatformWindow {
                 }
                 if ending {
                     active_touches.remove(&touch.id);
+                }
+            });
+        }
+
+        {
+            let cb = Arc::clone(&input_cb);
+            let window = Arc::downgrade(&self.window);
+            let mut mouse = Mouse::default();
+            self.window.on_mouse(move |input| {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                for event in mouse.events(input, window.scale_factor(), std::time::Instant::now()) {
+                    cb.lock()(event);
                 }
             });
         }

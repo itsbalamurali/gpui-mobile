@@ -157,6 +157,7 @@ pub(crate) mod frame_source;
 pub mod host;
 pub mod jni;
 pub mod keyboard;
+pub mod mouse;
 pub mod platform;
 pub mod platform_view;
 mod system_font_fallback;
