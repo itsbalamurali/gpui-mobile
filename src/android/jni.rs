@@ -451,6 +451,60 @@ pub fn query_night_mode_via_jni() -> bool {
 
 // ── input event processing ────────────────────────────────────────────────────
 
+/// A touchpad gesture is in progress: Android shows it as fingers without buttons.
+static TOUCHPAD_GESTURE: AtomicBool = AtomicBool::new(false);
+
+/// The event as a mouse reports it, or `None` when fingers or a stylus produced it.
+fn mouse_input(event: &android_activity::input::MotionEvent) -> Option<super::mouse::MouseInput> {
+    use android_activity::input::{Axis, MotionAction, Source, ToolType};
+
+    if event.source() != Source::Mouse {
+        return None;
+    }
+    let (action, pointer) = (event.action(), event.pointer_at_index(0));
+    let mut buttons = event.button_state().0;
+    if action == MotionAction::Down {
+        // Two fingers on a touchpad pan and pinch exactly like on the screen.
+        let gesture = buttons == 0 && pointer.tool_type() == ToolType::Finger;
+        TOUCHPAD_GESTURE.store(gesture, Ordering::Relaxed);
+    }
+    // Injected clicks may leave the buttons out.
+    if buttons == 0 && matches!(action, MotionAction::Down | MotionAction::Move) {
+        buttons = 1;
+    }
+    let hovering = matches!(
+        action,
+        MotionAction::HoverEnter
+            | MotionAction::HoverMove
+            | MotionAction::HoverExit
+            | MotionAction::Scroll
+    );
+    if !hovering && TOUCHPAD_GESTURE.load(Ordering::Relaxed) {
+        return None;
+    }
+    // No button is held while hovering, yet the HoverExit sent before a press already
+    // names the button, at the place the pointer has left.
+    if hovering || matches!(action, MotionAction::Up | MotionAction::Cancel) {
+        buttons = 0;
+    }
+    let scroll = if action == MotionAction::Scroll {
+        (
+            pointer.axis_value(Axis::Hscroll),
+            pointer.axis_value(Axis::Vscroll),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let meta = event.meta_state().0;
+    Some(super::mouse::MouseInput {
+        x: pointer.x(),
+        y: pointer.y(),
+        buttons,
+        scroll,
+        meta,
+    })
+}
+
 /// Process input events from the `AndroidApp` and dispatch them to the window.
 fn process_input_events(app: &AndroidApp) {
     let platform = match PLATFORM.get() {
@@ -525,6 +579,11 @@ fn process_input_events(app: &AndroidApp) {
                                 // the event back to the Java view hierarchy where
                                 // the platform view's FrameLayout lives.
                                 return android_activity::InputStatus::Unhandled;
+                            }
+
+                            if let Some(input) = mouse_input(motion_event) {
+                                win.handle_mouse(input);
+                                return android_activity::InputStatus::Handled;
                             }
 
                             for i in 0..pointer_count {
